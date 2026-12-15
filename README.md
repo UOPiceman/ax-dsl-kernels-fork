@@ -8,6 +8,7 @@ at load and runs a kernel directory through the model adapter its `manifest.json
 | directory | model | ggml-axera adapter |
 |---|---|---|
 | `models/qwen38_27b` | Qwen3.8-27B: whole-model prefill kernel, 16-layer decode group, 16k / 128k / 256k | `qwen38_27b` |
+| `models/qwen36_35b_a3b` | Qwen3.6-35B-A3B (MoE): multi-batch decode, fused DFlash2 verify/draft, ragged mixed-step (256k FP8 KV) | `qwen35_moe_sgl`, `dflash` |
 | `models/qwen35_35b_a3b` | Qwen3.5-35B-A3B (MoE) | `qwen35_moe` |
 | `models/qwen35_9b` | Qwen3.5-9B: whole-model prefill kernel, 16-layer decode group, 16k / 128k / 256k | `qwen35_whole` |
 | `models/qwen35_2b` | Qwen3.5-2B: whole-model prefill kernel, 12-layer decode group, 16k / 128k / 256k | `qwen35_whole` |
