@@ -86,7 +86,7 @@ def dsv41_final_mhc_lm_head_c4(
     base_col = core * chunk
     want_top1 = local_max_val is not None and local_argmax is not None
     want_topk = local_topk_val is not None and local_topk_idx is not None
-    if want_top1:
+    if want_top1 and not want_topk:
         best_val = ax.dsl.full((rows, 1), ax.fp32, fill_value=-1e30)
         best_idx = ax.dsl.full((rows, 1), ax.int32, fill_value=0)
     top_val, top_idx = None, None
@@ -111,7 +111,7 @@ def dsv41_final_mhc_lm_head_c4(
         if want_top1 or want_topk:
             y_f32 = ax.dsl.cast(y_ocm, dtype=ax.fp32)
             col_off = ax.dsl.from_numpy(np.array([[vocab_offset + base_col + off]], dtype=np.int32))
-            if want_top1:
+            if want_top1 and not want_topk:
                 slab_val, slab_pos = ax.dsl.topk(y_f32, k=1)
                 slab_global = ax.dsl.add(slab_pos, col_off, output_dtype=ax.int32)
                 better = ax.dsl.cast(
@@ -129,8 +129,13 @@ def dsv41_final_mhc_lm_head_c4(
                     top_val, top_idx = _merge_topk_rows(top_val, top_idx, sv, si, topk_per_core)
 
     if want_top1:
-        ax.dsl.store(best_val, r=local_max_val[:, core : core + 1])
-        ax.dsl.store(best_idx, r=local_argmax[:, core : core + 1])
+        if want_topk:
+            # top_val / top_idx are sorted descending by ax.dsl.topk: col 0 is exact per-core Top-1.
+            ax.dsl.store(top_val[:, :1], r=local_max_val[:, core : core + 1])
+            ax.dsl.store(top_idx[:, :1], r=local_argmax[:, core : core + 1])
+        else:
+            ax.dsl.store(best_val, r=local_max_val[:, core : core + 1])
+            ax.dsl.store(best_idx, r=local_argmax[:, core : core + 1])
     if want_topk:
         k0 = core * topk_per_core
         ax.dsl.store(ax.dsl.cast(top_val, dtype=ax.bf16), r=local_topk_val[:, k0 : k0 + topk_per_core])
