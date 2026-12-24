@@ -29,6 +29,7 @@ from ax_kernels.deepseek_v4_1_flash_c4.common import publish
 from models.deepseek_v4_1_flash.kernels import linear_opt
 from models.deepseek_v4_1_flash.kernels.moe_macro_xexp_opt import route_and_init_accumulator_no_mhc
 from models.deepseek_v4_1_flash.kernels.moe_macro_opt import routed_macro_prefill_compacted
+from models.deepseek_v4_1_flash.kernels.moe_macro import route_and_init_accumulator_macro, routed_macro_prefill_nmc
 from models.deepseek_v4_1_flash.kernels.neulink_fused_opt import PAIRS_01_23, PAIRS_03_12
 from models.deepseek_v4_1_flash.kernels.supergraph_opt import install_supergraph_neulink_hook
 from models.deepseek_v4_1_flash.tools import compile_neulink_fused_aot as cfa
@@ -392,7 +393,9 @@ def compile_allgather_one(out_dir_str: str, rank: int, chunk_rows: int = 128) ->
     }
 
 
-def compile_moe_rs_one(out_dir_str: str, rank: int, lanes: int, chunk_rows: int = 128) -> tuple[str, dict]:
+def compile_moe_rs_one(
+    out_dir_str: str, rank: int, lanes: int, chunk_rows: int = 128, use_w10: bool = False
+) -> tuple[str, dict]:
     upstream_moe = importlib.import_module("ax_kernels.deepseek_v4_1_flash_c4.moe")
     upstream_moe.linear = linear_opt.linear
     cfa._patch_dynamic_ld_compat()
@@ -402,7 +405,8 @@ def compile_moe_rs_one(out_dir_str: str, rank: int, lanes: int, chunk_rows: int 
     out_dir = Path(out_dir_str)
     out_dir.mkdir(parents=True, exist_ok=True)
     rows = 2048
-    fname = f"moe_macro_2048_sp4_ep4_l{lanes}_rs_nvfp4_nl_r{rank}.axmodel"
+    pfx = "w10_" if use_w10 else ""
+    fname = f"{pfx}moe_macro_2048_sp4_ep4_l{lanes}_rs_nvfp4_nl_r{rank}.axmodel"
     dst = out_dir / fname
     pt_dst = out_dir / f"{fname}.patch_table.txt"
     key = f"k=moe_prefill_sp4_r{rank}|prec=nvfp4|T=2048|h=0"
@@ -430,14 +434,24 @@ def compile_moe_rs_one(out_dir_str: str, rank: int, lanes: int, chunk_rows: int 
             r_n, hidden = tmp_x.shape
             core = ax.program_id(0)
             columns = token_slice(core, 4, hidden)
-            ids, probs, acc = route_and_init_accumulator_no_mhc(
-                tmp_x, valid, router_shared_gate_up, router_shared_scale, bias,
-                (shared_down[columns], shared_down_scale[columns]), columns, router_bf16=router_bf16,
-            )
-            total = routed_macro_prefill_compacted(
-                tmp_x, ids, probs, (expert_gate_up, expert_gate_up_scale),
-                (expert_down, expert_down_scale), acc, ep_rank, lanes=lanes,
-            )
+            if use_w10:
+                ids, probs, acc = route_and_init_accumulator_macro(
+                    tmp_x, valid, router_shared_gate_up, router_shared_scale, bias,
+                    (shared_down[columns], shared_down_scale[columns]), columns, router_bf16=router_bf16,
+                )
+                total = routed_macro_prefill_nmc(
+                    tmp_x, ids, probs, (expert_gate_up, expert_gate_up_scale),
+                    (expert_down, expert_down_scale), acc, ep_rank, lanes=lanes,
+                )
+            else:
+                ids, probs, acc = route_and_init_accumulator_no_mhc(
+                    tmp_x, valid, router_shared_gate_up, router_shared_scale, bias,
+                    (shared_down[columns], shared_down_scale[columns]), columns, router_bf16=router_bf16,
+                )
+                total = routed_macro_prefill_compacted(
+                    tmp_x, ids, probs, (expert_gate_up, expert_gate_up_scale),
+                    (expert_down, expert_down_scale), acc, ep_rank, lanes=lanes,
+                )
             ax.dsl.store(total[:r_n], r=partial[:, columns])
             neulink_reducescatter_2048_split_bf16(
                 partial,
@@ -485,6 +499,7 @@ def main():
     ap.add_argument("--only", choices=("all", "ag", "ag_hi", "moe"), default="all")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--chunk-rows", type=int, default=128)
+    ap.add_argument("--w10", action="store_true")
     args = ap.parse_args()
 
     t0 = time.perf_counter()
@@ -499,7 +514,7 @@ def main():
                 futs[ex.submit(compile_allgather_hi_one, args.out_dir, r, args.chunk_rows)] = ("ag_hi", r)
         if args.only in ("all", "moe"):
             for r in range(4):
-                futs[ex.submit(compile_moe_rs_one, args.out_dir, r, args.lanes, args.chunk_rows)] = ("moe", r)
+                futs[ex.submit(compile_moe_rs_one, args.out_dir, r, args.lanes, args.chunk_rows, args.w10)] = ("moe", r)
         for fut in as_completed(futs):
             kind, r = futs[fut]
             k, ent = fut.result()
