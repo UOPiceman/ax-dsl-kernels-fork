@@ -11,9 +11,9 @@ Kept in a dedicated module so all existing Wave-3 & Wave-4 Stage-1 cache keys st
 
 from __future__ import annotations
 
-import os
 import numpy as np
 import axnn.dsl as ax
+from axnn.opset import datatype
 from ax_kernels.utils import rmsnorm, token_slice
 
 from .linear_opt import distributed_projection, scale2_of, scale_group_of
@@ -27,9 +27,7 @@ from ax_kernels.deepseek_v4_1_flash_c4.attention_ops import (
     valid_ids,
 )
 from ax_kernels.deepseek_v4_1_flash_c4.cache import (
-    decode_fp4,
     decode_swa,
-    gather_main,
     native_rows,
     rounded_index_query,
 )
@@ -48,16 +46,18 @@ from .attention_batched_opt import (
     _select_positions_batched,
     _update_window_batched,
 )
+from .kv_native import (
+    maybe_preload_slot_main_scale_shocm,
+    native_sparse_attention_row,
+)
+from .attention_prefill_onchip import run_onchip_two_half_attention_prefill
+from .indexer_coop import cooperative_select_positions_full
 from .attention_opt import (
     _distributed_projection_pipelined,
     _sparse_context_bf16_single_exp,
     _sparse_context_fp32,
 )
-from .attention_prefill_opt import (
-    _decode_contiguous_swa_window,
-    _project_woa_from_ddr,
-)
-
+from .attention_prefill_opt import _decode_contiguous_swa_window
 
 
 def _project_woa_from_ddr_synced(tmp_q, woa, soa, latent, core: int, barrier_zero_bf16):
@@ -75,7 +75,10 @@ def _project_woa_from_ddr_synced(tmp_q, woa, soa, latent, core: int, barrier_zer
         g_cols = slice(max(own_cols.start, group * low_rank), min(own_cols.stop, (group + 1) * low_rank))
         q_off = group * group_in
         oc_slices = [(oc_l, min(oc_l + 256, g_cols.stop)) for oc_l in range(g_cols.start, g_cols.stop, 256)]
-        accs = [ax.dsl.create_tensor((rows, oc_r - oc_l), ax.fp32) for (oc_l, oc_r) in oc_slices]
+        zero_bf16 = ax.dsl.zeros((1,), ax.bf16)
+        accs = [latent[:, oc_l:oc_r] for (oc_l, oc_r) in oc_slices]
+        for a in accs:
+            ax.dsl.expand(zero_bf16, shape=a.shape, r=a)
         for k in range(0, group_in, ic_step):
             xk = ax.dsl.load(tmp_q[:, q_off + k : q_off + k + ic_step])
             if first_tile:
@@ -84,12 +87,17 @@ def _project_woa_from_ddr_synced(tmp_q, woa, soa, latent, core: int, barrier_zer
             for idx, (oc_l, oc_r) in enumerate(oc_slices):
                 wk = ax.dsl.load(woa[oc_l:oc_r, k : k + ic_step])
                 sk = ax.dsl.load(soa[oc_l:oc_r, k // grp : (k + ic_step) // grp])
-                mm_kw = dict(transposed=True, w_scale=sk, output_dtype=ax.fp32, output_add_assign=k > 0, r=accs[idx])
+                mm_kw = dict(
+                    transposed=True,
+                    w_scale=sk,
+                    output_dtype=ax.bf16,
+                    output_add_assign=True,
+                    r=accs[idx],
+                )
                 if s2 is not None:
                     mm_kw["w_scale2"] = s2
                 ax.dsl.matmul(xk, wk, **mm_kw)
-        for idx, (oc_l, oc_r) in enumerate(oc_slices):
-            ax.dsl.cast(accs[idx], dtype=ax.bf16, r=latent[:, oc_l:oc_r])
+
 
 def _batched_select_positions_single_tile(
     iq_blk,       # [m_q, ih, idim] BF16
@@ -171,8 +179,12 @@ def _batched_select_positions_single_tile(
                 keys = ax.dsl.index_select(cache, phys[part], dim=0)
                 scl = ax.dsl.index_select(scales, phys[part], dim=0)
                 if cache.dtype == ax.uint8:
-                    keys, scl = decode_fp4(keys, scl, 32), None
-                dot = linear(qf, keys, scl, "index_score_bat", output_dtype=ax.fp32).reshape(m_q, ih, t_w)
+                    dot = ax.dsl.matmul(
+                        qf, keys.view(datatype.mxfp4_x2), w_scale=scl.view(ax.mxe8m0),
+                        transposed=True, output_dtype=ax.fp32,
+                    ).reshape(m_q, ih, t_w)
+                else:
+                    dot = linear(qf, keys, scl, "index_score_bat", output_dtype=ax.fp32).reshape(m_q, ih, t_w)
                 ax.dsl.sum(
                     ax.dsl.maximum(dot, scalar(0.0, ax.fp32)) * wb,
                     dim=1,
@@ -245,9 +257,12 @@ def _batched_select_positions_single_tile(
         keys = ax.dsl.index_select(index, phys[part], dim=0)
         scale = ax.dsl.index_select(ks, phys[part], dim=0)
         if index.dtype == ax.uint8:
-            keys, scale = decode_fp4(keys, scale, 32), None
-        # Single Tensor-Core MatMul for all m_q * ih queries against 512 keys (8x less DDR!)
-        dot = linear(q_flat, keys, scale, "index_score_bat", output_dtype=ax.fp32).reshape(m_q, ih, t_w)
+            dot = ax.dsl.matmul(
+                q_flat, keys.view(datatype.mxfp4_x2), w_scale=scale.view(ax.mxe8m0),
+                transposed=True, output_dtype=ax.fp32,
+            ).reshape(m_q, ih, t_w)
+        else:
+            dot = linear(q_flat, keys, scale, "index_score_bat", output_dtype=ax.fp32).reshape(m_q, ih, t_w)
         ax.dsl.sum(
             ax.dsl.maximum(dot, scalar(0.0, ax.fp32)) * w_bcast,
             dim=1,
@@ -443,9 +458,9 @@ def attention_prefill_v2_opt(
     raw_latent = ax.dsl.create_tensor((rows, wqa.shape[0]), ax.bf16, ax.MemoryType.SHARED_OCM)
     _proj(layer_input, wqa, sqa, raw_latent, "q_latent")
     publish(raw_latent)
-    rmsnorm(raw_latent[owner], value(nq), eps=1e-20, r=raw_latent[owner])
-    publish(raw_latent)
-    normalized_q = raw_latent
+    normalized_q = ax.dsl.create_tensor((rows, wqa.shape[0]), ax.bf16, ax.MemoryType.SHARED_OCM)
+    rmsnorm(raw_latent[owner], value(nq), eps=1e-20, r=normalized_q[owner])
+    publish(normalized_q)
 
     if computes_index:
         index_query = ax.dsl.create_tensor((rows, wi.shape[-2]), ax.bf16, ax.MemoryType.SHARED_OCM)
@@ -459,7 +474,9 @@ def attention_prefill_v2_opt(
     picks = None
     if computes_index:
         ih = wh.shape[0]
-        queries = index_query[owner].reshape(loc_rows, ih, -1)
+        queries_loc = ax.dsl.create_tensor(index_query[owner].shape, index_query.dtype)
+        ax.dsl.move(index_query[owner], r=queries_loc)
+        queries = queries_loc.reshape(loc_rows, ih, -1)
         iq = rounded_index_query(rotate(queries, cosine, sine, r=queries))
         iw = linear(
             layer_input[owner], wh, sh, "head_weight",
@@ -469,7 +486,7 @@ def attention_prefill_v2_opt(
         all_causal_v2 = index_quotient(value(positions) + scalar(1, ax.int32), ratio)
         all_lens_v2 = all_causal_v2 if valid_lengths is None else ax.dsl.minimum(value(valid_lengths), all_causal_v2)
         global_max_len_v2 = ax.dsl.max(all_lens_v2, dim=0, keepdim=True)
-        if os.environ.get("AX_ATTN_COMPACT_LONGCTX", "1") != "0" and mode == "reindex" and int(cap_per_seq) > 8192 and blocks is not None:
+        if mode == "reindex" and int(cap_per_seq) > 8192 and blocks is not None:
             # Compact 1-body range loop for T=128/256 long-ctx reindex_L32 (18 MB -> <1 MB, lockstep 4-core tiles).
             one_i = scalar(1, ax.int32)
             zero_i = scalar(0, ax.int32)
@@ -532,6 +549,12 @@ def attention_prefill_v2_opt(
             rb_z = ax.dsl.mul(last_p[0:1, 0:1].reshape(1), scalar(0, ax.int32), output_dtype=ax.int32)
             own_g = ax.dsl.add(ax.dsl.from_numpy(np.arange(start, end, dtype=np.int32)), rb_z, output_dtype=ax.int32)
             picks = ax.dsl.index_select(selected, own_g, dim=0)
+        elif mode == "full" and loc_rows >= 8 and loc_rows % 8 == 0:
+            picks = cooperative_select_positions_full(
+                iq, iw, mb0, index, index_scale, lengths, global_max_len_v2,
+                selected.shape[-1], core, scan_width=2048,
+            )
+            ax.dsl.store(picks, r=selected[owner])
         else:
             picks = ax.dsl.create_tensor((loc_rows, selected.shape[-1]), ax.int32)
             # 8-query batched Indexer blocks: zero nested ax.dsl.range, 8x less index DDR bandwidth!
@@ -553,143 +576,184 @@ def attention_prefill_v2_opt(
                 )
             ax.dsl.store(picks, r=selected[owner])
 
-    # Decode contiguous SWA window [pos_start - 127 .. pos_start + loc_rows - 1] ONCE per core!
     pos_start = pos[0:1]
     swa_base_0 = ax.dsl.add(value(swa_base[0:1]), bar_kv_z, output_dtype=ax.int32)
-    swa_keys, valid_hist = _decode_contiguous_swa_window(pos_start, swa_base_0, loc_rows, swa, swa_scale, dim)
-
     head_sink = value(sink)
-    fp32_sink = (head_sink.dtype == ax.fp32) and (not opt_bf16_ctx)
-    head_sink_bf16 = ax.dsl.cast(head_sink, dtype=ax.bf16) if not fp32_sink else head_sink
-
-    _proj(normalized_q, wqb, sqb, tmp_q, "q")
-    publish(tmp_q)
-    # SSA-enforced SHARED_OCM Barrier 1: guarantees all 4 cores finish writing tmp_q DDR before any core reads!
-    own_wqb_cols = token_slice(core, 4, wqb.shape[-2])
-    bar1 = ax.dsl.create_tensor((4, 16), ax.bf16, ax.MemoryType.SHARED_OCM)
-    ax.dsl.load(tmp_q[rows - 1 : rows, own_wqb_cols.stop - 16 : own_wqb_cols.stop], r=bar1[core : core + 1])
-    publish(bar1)
-    bar1_i32 = ax.dsl.cast(ax.dsl.cast(bar1, dtype=ax.fp32).reshape(1, 64), dtype=ax.int32)
-    bar1_z = ax.dsl.mul(
-        ax.dsl.sum(bar1_i32, dim=-1, output_dtype=ax.int32),
-        scalar(0, ax.int32),
-        output_dtype=ax.int32,
-    ).reshape(1)
-
     picks_use = value(selected[owner]) if (mode == "reuse" or opt_preselected) else picks
-    k = picks_use.shape[-1]
-    ctx_fn = _sparse_context_fp32 if fp32_sink else _sparse_context_bf16_single_exp
-    sink_use = head_sink if fp32_sink else head_sink_bf16
-    swa_128_off = ax.dsl.from_numpy(np.arange(128, dtype=np.int32))
-    scale_q = scalar(dim**-0.5)
-    start_s = ax.dsl.add(scalar(start, ax.int32).reshape(1), bar1_z, output_dtype=ax.int32)
-
-    # RBA Round 4: for 4K packs (cap_per_seq <= 8192), 4-core parallel pre-decode of active slot main KV
-    # into SHARED_OCM (2.0 MiB for ratio=2 / 4.0 MiB for ratio=1) replaces 64x per-row random DDR gather_main
-    # with pure on-chip OCM index_select (3.09x faster, bit-exact max_diff=0.0).
     use_ocm_main = bool(opt_ocm_decode_main and int(cap_per_seq) <= 8192 and heads <= 16)
-    decoded_main = None
-    if use_ocm_main:
-        decode_n = 2048 if int(ratio) == 2 else 4096
-        decoded_main = ax.dsl.create_tensor((decode_n, dim), ax.bf16, ax.MemoryType.SHARED_OCM)
-        my_k = token_slice(core, 4, decode_n)
-        mb0_sync = ax.dsl.add(mb0, bar1_z, output_dtype=ax.int32)
-        k_idx = ax.dsl.add(ax.dsl.from_numpy(np.arange(my_k.start, my_k.stop, dtype=np.int32)), mb0_sync, output_dtype=ax.int32)
-        native_rows(
-            ax.dsl.index_select(main, k_idx, dim=0),
-            ax.dsl.index_select(main_scale, k_idx, dim=0),
-            16,
-            r=decoded_main[my_k],
+
+    p_ocm_fused = None
+    if not use_ocm_main and heads == 64 and rows == 256:
+        # On-chip staggered pair attention overlaps 1-ahead main_scale DDR gathers behind Softmax+PV;
+        # when fused_ffn is active, keep WoB partial in SHARED_OCM (0 DDR spill, 0 bar3!).
+        main_scale_src, scale_is_slot_rel = main_scale, False
+        use_shocm_p = mid_x_out is not None
+        p_out_onchip = run_onchip_two_half_attention_prefill(
+            normalized_q,
+            cos,
+            sin,
+            pos_start,
+            swa_base_0,
+            swa,
+            swa_scale,
+            picks_use,
+            lengths,
+            mb0,
+            main,
+            main_scale_src,
+            scale_is_slot_rel=scale_is_slot_rel,
+            head_sink=head_sink,
+            wqb=wqb,
+            sqb=sqb,
+            woa=woa,
+            soa=soa,
+            wob=wob,
+            sob=sob,
+            partial=partial,
+            owner=owner,
+            core=core,
+            return_shocm_partial=use_shocm_p,
         )
-        publish(decoded_main)
-        # SSA-enforced NaN-immune SHARED_OCM barrier: guarantees all 4 cores finish decoding
-        # decoded_main before any core enters row_body and gathers from decoded_main.
-        bar_ocm = ax.dsl.create_tensor((4, 16), ax.bf16, ax.MemoryType.SHARED_OCM)
-        ax.dsl.move(decoded_main[my_k.stop - 1 : my_k.stop, 0:16], r=bar_ocm[core : core + 1])
-        publish(bar_ocm)
-        bar_ocm_i32 = ax.dsl.cast(ax.dsl.cast(bar_ocm, dtype=ax.fp32).reshape(1, 64), dtype=ax.int32)
-        bar_ocm_z = ax.dsl.mul(
-            ax.dsl.sum(bar_ocm_i32, dim=-1, output_dtype=ax.int32),
+        if use_shocm_p:
+            p_ocm_fused = p_out_onchip
+    else:
+        # Decode contiguous SWA window [pos_start - 127 .. pos_start + loc_rows - 1] ONCE per core!
+        swa_keys, valid_hist = _decode_contiguous_swa_window(pos_start, swa_base_0, loc_rows, swa, swa_scale, dim)
+
+        fp32_sink = (head_sink.dtype == ax.fp32) and (not opt_bf16_ctx)
+        head_sink_bf16 = ax.dsl.cast(head_sink, dtype=ax.bf16) if not fp32_sink else head_sink
+
+        _proj(normalized_q, wqb, sqb, tmp_q, "q")
+        publish(tmp_q)
+        # SSA-enforced SHARED_OCM Barrier 1: guarantees all 4 cores finish writing tmp_q DDR before any core reads!
+        own_wqb_cols = token_slice(core, 4, wqb.shape[-2])
+        bar1 = ax.dsl.create_tensor((4, 16), ax.bf16, ax.MemoryType.SHARED_OCM)
+        ax.dsl.load(tmp_q[rows - 1 : rows, own_wqb_cols.stop - 16 : own_wqb_cols.stop], r=bar1[core : core + 1])
+        publish(bar1)
+        bar1_i32 = ax.dsl.cast(ax.dsl.cast(bar1, dtype=ax.fp32).reshape(1, 64), dtype=ax.int32)
+        bar1_z = ax.dsl.mul(
+            ax.dsl.sum(bar1_i32, dim=-1, output_dtype=ax.int32),
             scalar(0, ax.int32),
             output_dtype=ax.int32,
         ).reshape(1)
-        start_s = ax.dsl.add(start_s, bar_ocm_z, output_dtype=ax.int32)
 
-    # Compact ax.dsl.range row loop (1 graph body instead of 32x/64x unrolled copies!)
-    def row_body(r_idx, dummy):
-        r1 = r_idx.reshape(1)
-        g_idx = ax.dsl.add(r1, start_s, output_dtype=ax.int32)
-        q_r = ax.dsl.index_select(tmp_q, g_idx, dim=0).reshape(1, heads, dim)
-        ax.dsl.mul(q_r, scale_q, output_dtype=ax.bf16, r=q_r)
-        c_r = ax.dsl.index_select(cosine, r1, dim=0)
-        s_r = ax.dsl.index_select(sine, r1, dim=0)
-        rotate(q_r, c_r, s_r, r=q_r)
+        k = picks_use.shape[-1]
+        ctx_fn = _sparse_context_fp32 if fp32_sink else _sparse_context_bf16_single_exp
+        sink_use = head_sink if fp32_sink else head_sink_bf16
+        swa_128_off = ax.dsl.from_numpy(np.arange(128, dtype=np.int32))
+        scale_q = scalar(dim**-0.5)
+        start_s = ax.dsl.add(scalar(start, ax.int32).reshape(1), bar1_z, output_dtype=ax.int32)
 
-        keys_buf = ax.dsl.create_tensor((128 + k, dim), ax.bf16)
-        swa_idx = ax.dsl.add(r1, swa_128_off, output_dtype=ax.int32)
-        ax.dsl.index_select(swa_keys, swa_idx, dim=0, r=keys_buf[:128])
-        v_swa = ax.dsl.index_select(valid_hist, swa_idx, dim=0).reshape(1, 128)
-
-        ids_r = ax.dsl.index_select(picks_use, r1, dim=0).reshape(k)
-        len_r = ax.dsl.index_select(lengths, r1, dim=0)
-        safe_mask = valid_ids(ids_r, len_r)
+        decoded_main = None
         if use_ocm_main:
-            rel = ax.dsl.add(ax.dsl.mul(ids_r, safe_mask, output_dtype=ax.int32), bar_ocm_z, output_dtype=ax.int32)
-            ax.dsl.index_select(decoded_main, rel, dim=0, r=keys_buf[128:])
-        else:
-            phys = ax.dsl.add(ax.dsl.mul(ids_r, safe_mask, output_dtype=ax.int32), mb0, output_dtype=ax.int32)
-            gather_main(main, main_scale, phys, None, r=keys_buf[128:])
-        valid_all = ax.dsl.concat(v_swa, safe_mask.reshape(1, k), dim=1)
-        ctx_fn(q_r, keys_buf, valid_all, sink_use, r=q_r)
-        rotate(q_r, c_r, s_r, inverse=True, r=q_r)
-        ax.dsl.select_scatter(q_r.reshape(1, heads * dim), g_idx, dim=0, r=tmp_q)
-        # Keep strict data dependency from select_scatter / q_r into carry_out (always 0!)
-        q0_z = ax.dsl.mul(
-            ax.dsl.cast(ax.dsl.cast(q_r[0:1, 0:1, 0:1].reshape(1), dtype=ax.fp32), dtype=ax.int32),
-            scalar(0, ax.int32),
-            output_dtype=ax.int32,
+            decode_n = 2048 if int(ratio) == 2 else 4096
+            decoded_main = ax.dsl.create_tensor((decode_n, dim), ax.bf16, ax.MemoryType.SHARED_OCM)
+            my_k = token_slice(core, 4, decode_n)
+            mb0_sync = ax.dsl.add(mb0, bar1_z, output_dtype=ax.int32)
+            k_idx = ax.dsl.add(ax.dsl.from_numpy(np.arange(my_k.start, my_k.stop, dtype=np.int32)), mb0_sync, output_dtype=ax.int32)
+            native_rows(
+                ax.dsl.index_select(main, k_idx, dim=0),
+                ax.dsl.index_select(main_scale, k_idx, dim=0),
+                16,
+                r=decoded_main[my_k],
+            )
+            publish(decoded_main)
+            bar_ocm = ax.dsl.create_tensor((4, 16), ax.bf16, ax.MemoryType.SHARED_OCM)
+            ax.dsl.move(decoded_main[my_k.stop - 1 : my_k.stop, 0:16], r=bar_ocm[core : core + 1])
+            publish(bar_ocm)
+            bar_ocm_i32 = ax.dsl.cast(ax.dsl.cast(bar_ocm, dtype=ax.fp32).reshape(1, 64), dtype=ax.int32)
+            bar_ocm_z = ax.dsl.mul(
+                ax.dsl.sum(bar_ocm_i32, dim=-1, output_dtype=ax.int32),
+                scalar(0, ax.int32),
+                output_dtype=ax.int32,
+            ).reshape(1)
+            start_s = ax.dsl.add(start_s, bar_ocm_z, output_dtype=ax.int32)
+
+        use_native_qk = not use_ocm_main
+        sink_bf16_nat = ax.dsl.cast(head_sink, dtype=ax.bf16) if head_sink.dtype != ax.bf16 else head_sink
+        main_scale_src, scale_is_slot_rel = (
+            maybe_preload_slot_main_scale_shocm(main_scale, mb0, int(cap_per_seq), core)
+            if use_native_qk
+            else (main_scale, False)
         )
-        return (ax.dsl.add(dummy, q0_z, output_dtype=ax.int32),)
 
-    zero = scalar(0, ax.int32)
-    one = scalar(1, ax.int32)
-    carry_in = ax.dsl.full((1,), ax.int32, fill_value=0)
-    (carry_out,) = ax.dsl.range(scalar(0, ax.int32), zero, scalar(loc_rows, ax.int32), one, row_body, carry_in)
-    # SSA-enforced SHARED_OCM + outer-body tmp_q Barrier 2:
-    # 1. Read last row strictly after range (via carry_out), store back to tmp_q in OUTER body so publish(tmp_q) binds!
-    # 2. Also publish SHARED_OCM bar2 for cross-core hardware fence!
-    bar2 = ax.dsl.create_tensor((4, 16), ax.bf16, ax.MemoryType.SHARED_OCM)
-    last_row_idx = ax.dsl.add(scalar(end - 1, ax.int32).reshape(1), carry_out, output_dtype=ax.int32)
-    last_tail = ax.dsl.index_select(tmp_q, last_row_idx, dim=0)[:, :16]
-    ax.dsl.move(last_tail, r=bar2[core : core + 1])
-    ax.dsl.store(last_tail, r=tmp_q[end - 1 : end, :16])
-    publish(tmp_q, bar2)
-    bar2_i32 = ax.dsl.cast(ax.dsl.cast(bar2, dtype=ax.fp32).reshape(1, 64), dtype=ax.int32)
-    bar2_z = ax.dsl.cast(
-        ax.dsl.mul(ax.dsl.sum(bar2_i32, dim=-1, output_dtype=ax.int32), scalar(0, ax.int32), output_dtype=ax.int32),
-        dtype=ax.bf16,
-    )
+        # Compact ax.dsl.range row loop (1 graph body instead of 32x/64x unrolled copies!)
+        def row_body(r_idx, dummy):
+            r1 = r_idx.reshape(1)
+            g_idx = ax.dsl.add(r1, start_s, output_dtype=ax.int32)
+            q_r = ax.dsl.index_select(tmp_q, g_idx, dim=0).reshape(1, heads, dim)
+            ax.dsl.mul(q_r, scale_q, output_dtype=ax.bf16, r=q_r)
+            c_r = ax.dsl.index_select(cosine, r1, dim=0)
+            s_r = ax.dsl.index_select(sine, r1, dim=0)
+            rotate(q_r, c_r, s_r, r=q_r)
 
-    latent = ax.dsl.create_tensor((rows, woa.shape[0]), ax.bf16, ax.MemoryType.SHARED_OCM)
-    # Feed zero bar2_z into tmp_q read or latent init via SSA dependency (prevents WoA hoisting before Barrier 2)
-    _project_woa_from_ddr_synced(tmp_q, woa, soa, latent, core, bar2_z)
-    publish(latent)
-    _proj(latent, wob, sob, partial, "wo_b")
-    if mid_x_out is not None:
-        publish(partial)
-        # SSA-enforced SHARED_OCM Barrier 3: guarantees all 4 cores finish writing partial DDR columns
-        # before any core reads partial[owner] rows in fused FFN begin_branch! (latent is dead -> <= 5.0 MiB SHOCM)
-        own_wob_cols = token_slice(core, 4, hidden)
-        bar3 = ax.dsl.create_tensor((4, 16), ax.bf16, ax.MemoryType.SHARED_OCM)
-        ax.dsl.load(partial[rows - 1 : rows, own_wob_cols.stop - 16 : own_wob_cols.stop], r=bar3[core : core + 1])
-        publish(bar3)
-        bar3_i32 = ax.dsl.cast(ax.dsl.cast(bar3, dtype=ax.fp32).reshape(1, 64), dtype=ax.int32)
-        bar3_z = ax.dsl.cast(
-            ax.dsl.mul(ax.dsl.sum(bar3_i32, dim=-1, output_dtype=ax.int32), scalar(0, ax.int32), output_dtype=ax.int32),
+            swa_idx = ax.dsl.add(r1, swa_128_off, output_dtype=ax.int32)
+            v_swa = ax.dsl.index_select(valid_hist, swa_idx, dim=0).reshape(1, 128)
+            ids_r = ax.dsl.index_select(picks_use, r1, dim=0).reshape(k)
+            len_r = ax.dsl.index_select(lengths, r1, dim=0)
+            safe_mask = valid_ids(ids_r, len_r)
+            valid_all = ax.dsl.concat(v_swa, safe_mask.reshape(1, k), dim=1)
+
+            if use_native_qk:
+                swa_v_r = ax.dsl.index_select(swa_keys, swa_idx, dim=0)
+                rel_id = ax.dsl.mul(ids_r, safe_mask, output_dtype=ax.int32)
+                phys = ax.dsl.add(rel_id, mb0, output_dtype=ax.int32)
+                m_pay = ax.dsl.index_select(main, phys, dim=0)
+                m_sc = ax.dsl.index_select(main_scale_src, rel_id if scale_is_slot_rel else phys, dim=0)
+                native_sparse_attention_row(
+                    q_r, swa_v_r, None, None, m_pay, m_sc, valid_all, sink_bf16_nat, out_r=q_r
+                )
+            else:
+                keys_buf = ax.dsl.create_tensor((128 + k, dim), ax.bf16)
+                ax.dsl.index_select(swa_keys, swa_idx, dim=0, r=keys_buf[:128])
+                rel = ax.dsl.add(ax.dsl.mul(ids_r, safe_mask, output_dtype=ax.int32), bar_ocm_z, output_dtype=ax.int32)
+                ax.dsl.index_select(decoded_main, rel, dim=0, r=keys_buf[128:])
+                ctx_fn(q_r, keys_buf, valid_all, sink_use, r=q_r)
+            rotate(q_r, c_r, s_r, inverse=True, r=q_r)
+            ax.dsl.select_scatter(q_r.reshape(1, heads * dim), g_idx, dim=0, r=tmp_q)
+            q0_z = ax.dsl.mul(
+                ax.dsl.cast(ax.dsl.cast(q_r[0:1, 0:1, 0:1].reshape(1), dtype=ax.fp32), dtype=ax.int32),
+                scalar(0, ax.int32),
+                output_dtype=ax.int32,
+            )
+            return (ax.dsl.add(dummy, q0_z, output_dtype=ax.int32),)
+
+        zero = scalar(0, ax.int32)
+        one = scalar(1, ax.int32)
+        carry_in = ax.dsl.full((1,), ax.int32, fill_value=0)
+        (carry_out,) = ax.dsl.range(scalar(0, ax.int32), zero, scalar(loc_rows, ax.int32), one, row_body, carry_in)
+        bar2 = ax.dsl.create_tensor((4, 16), ax.bf16, ax.MemoryType.SHARED_OCM)
+        last_row_idx = ax.dsl.add(scalar(end - 1, ax.int32).reshape(1), carry_out, output_dtype=ax.int32)
+        last_tail = ax.dsl.index_select(tmp_q, last_row_idx, dim=0)[:, :16]
+        ax.dsl.move(last_tail, r=bar2[core : core + 1])
+        ax.dsl.store(last_tail, r=tmp_q[end - 1 : end, :16])
+        publish(tmp_q, bar2)
+        bar2_i32 = ax.dsl.cast(ax.dsl.cast(bar2, dtype=ax.fp32).reshape(1, 64), dtype=ax.int32)
+        bar2_z = ax.dsl.cast(
+            ax.dsl.mul(ax.dsl.sum(bar2_i32, dim=-1, output_dtype=ax.int32), scalar(0, ax.int32), output_dtype=ax.int32),
             dtype=ax.bf16,
         )
-        p_ocm = ax.dsl.create_tensor((rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
-        ax.dsl.add(ax.dsl.load(partial[owner]), bar3_z, output_dtype=ax.bf16, r=p_ocm[owner])
+
+        latent = ax.dsl.create_tensor((rows, woa.shape[0]), ax.bf16, ax.MemoryType.SHARED_OCM)
+        _project_woa_from_ddr_synced(tmp_q, woa, soa, latent, core, bar2_z)
+        publish(latent)
+        _proj(latent, wob, sob, partial, "wo_b")
+    if mid_x_out is not None:
+        if p_ocm_fused is not None:
+            p_ocm = p_ocm_fused
+        else:
+            publish(partial)
+            own_wob_cols = token_slice(core, 4, hidden)
+            bar3 = ax.dsl.create_tensor((4, 16), ax.bf16, ax.MemoryType.SHARED_OCM)
+            ax.dsl.load(partial[rows - 1 : rows, own_wob_cols.stop - 16 : own_wob_cols.stop], r=bar3[core : core + 1])
+            publish(bar3)
+            bar3_i32 = ax.dsl.cast(ax.dsl.cast(bar3, dtype=ax.fp32).reshape(1, 64), dtype=ax.int32)
+            bar3_z = ax.dsl.cast(
+                ax.dsl.mul(ax.dsl.sum(bar3_i32, dim=-1, output_dtype=ax.int32), scalar(0, ax.int32), output_dtype=ax.int32),
+                dtype=ax.bf16,
+            )
+            p_ocm = ax.dsl.create_tensor((rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
+            ax.dsl.add(ax.dsl.load(partial[owner]), bar3_z, output_dtype=ax.bf16, r=p_ocm[owner])
         ffn_x = ax.dsl.create_tensor((rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
         begin_branch(
             residual_out, next_pre, m_hc, None, m_base, m_gain, m_norm,

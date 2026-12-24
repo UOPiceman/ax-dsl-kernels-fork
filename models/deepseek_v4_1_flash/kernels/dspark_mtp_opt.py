@@ -10,8 +10,6 @@ Implements exact official `DSparkAttention` from DeepSeek-V4.1-Flash:
 from __future__ import annotations
 
 import numpy as np
-import torch
-import torch.nn.functional as F
 import axnn.dsl as ax
 
 from ax_kernels.utils import rmsnorm, token_slice
@@ -135,40 +133,6 @@ def dspark_mtp_attn_c4(
     return partial, next_pre, post, comb
 
 
-def update_dspark_window_kv_cpu(
-    main_x: torch.Tensor,
-    wkv_bf16: torch.Tensor,
-    kv_norm_bf16: torch.Tensor,
-    window_kv: torch.Tensor,
-    window_valid: torch.Tensor,
-    start_pos: int,
-) -> None:
-    """Update one MTP stage's SWA-128 window_kv ring buffer from newly committed `main_x` tokens."""
-    from ax_kernels.deepseek_v4_1_flash_c4.benchmark import rotary
-
-    seqlen = main_x.shape[0]
-    if seqlen <= 0:
-        return
-    win = window_kv.shape[0]
-    raw_kv = F.linear(main_x, wkv_bf16)
-    rms = (raw_kv.square().mean(-1, keepdim=True) + 1e-20).rsqrt()
-    kv = (raw_kv * rms * kv_norm_bf16).to(torch.bfloat16)
-
-    pos = torch.arange(start_pos, start_pos + seqlen, dtype=torch.int32)
-    cos, sin = rotary(pos, ratio=0)
-    tail = kv[:, -64:].float().reshape(seqlen, 32, 2)
-    x0, x1 = tail[..., 0], tail[..., 1]
-    y0 = x0 * cos - x1 * sin
-    y1 = x0 * sin + x1 * cos
-    kv_rot = kv.clone()
-    kv_rot[:, -64:] = torch.stack([y0, y1], dim=-1).reshape(seqlen, 64).to(torch.bfloat16)
-
-    for i in range(seqlen):
-        slot = (start_pos + i) % win
-        window_kv[slot].copy_(kv_rot[i])
-        window_valid[slot] = 1
-
-
 @ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=True)
 def dspark_main_proj_c4(
     tap0,
@@ -225,103 +189,3 @@ def dspark_main_proj_c4(
         y_norm = rmsnorm(y_shared[t_sl], value(norm_w), eps=1e-20)
         ax.dsl.store(y_norm, r=out_main_x[t_sl])
     return out_main_x
-
-
-@ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=True)
-def dspark_main_proj_kv_c4(
-    tap0,
-    tap1,
-    tap2,
-    w_proj,
-    s_proj,
-    norm_w,
-    wkv_b,
-    skv_b,
-    nkv_b,
-    out_mtp_kv,
-    cos0=None,
-    sin0=None,
-):
-    """4-core NPU DSpark tap mean-pool + main_proj + 3-stage MTP KV projection + RMSNorm.
-
-    Reuses already-loaded `mtp_super_banks` (`wkv_b`, `skv_b`, `nkv_b`, 0 extra CMM) to sink
-    CPU `commit_dspark_main_x` GEMM (3 x n_acc x 512 x 5120) directly into the NPU tail.
-    Handles any T in {1, 6, 8, 16, 32, 64} using OCM-safe <=32-row chunks.
-      tap0, tap1, tap2: BF16[T, 4, 5120]
-      w_proj, s_proj:   MXFP8[5120, 15360], E8M0[5120, 480]
-      norm_w:           BF16[5120]
-      wkv_b, skv_b:     NVFP4[3, 512, 2560] + E4M3[3, 512, 320] (or MXFP8[3, 512, 5120] + E8M0[3, 512, 160])
-      nkv_b:            BF16[3, 512]
-      out_mtp_kv:       BF16[3, T, 512] (RMSNorm'd; CPU only applies 32-dim RoPE + ring scatter)
-    """
-    rows, streams, hidden = tap0.shape
-    core = ax.program_id(0)
-    assert ax.num_programs(0) == 4 and streams == 4 and w_proj.shape == (hidden, 3 * hidden)
-    assert wkv_b.shape[0] == 3 and wkv_b.shape[1] == 512 and out_mtp_kv.shape == (3, rows, 512)
-
-    inv4 = scalar(0.25, ax.fp32)
-    oc_sl = token_slice(core, 4, hidden)
-    kv_oc = token_slice(core, 4, 512)  # 128 cols/core
-    norm_v = value(norm_w)
-    chunk_step = 32 if rows > 32 else rows
-
-    for c0 in range(0, rows, chunk_step):
-        c_rows = min(chunk_step, rows - c0)
-        t_sl = token_slice(core, 4, c_rows)
-
-        h_cat = ax.dsl.create_tensor((c_rows, 3 * hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
-        if t_sl.start < t_sl.stop:
-            g_sl = slice(c0 + t_sl.start, c0 + t_sl.stop)
-            for ti, tap in enumerate((tap0, tap1, tap2)):
-                r_loc = ax.dsl.load(tap[g_sl])
-                m = ax.dsl.mul(ax.dsl.sum(r_loc, dim=1, output_dtype=ax.fp32), inv4, output_dtype=ax.bf16)
-                ax.dsl.move(m, r=h_cat[t_sl, ti * hidden : (ti + 1) * hidden])
-        publish(h_cat)
-
-        y_shared = ax.dsl.create_tensor((c_rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
-        for left in range(oc_sl.start, oc_sl.stop, 256):
-            oc = slice(left, min(left + 256, oc_sl.stop))
-            linear(
-                h_cat,
-                w_proj[oc],
-                s_proj[oc],
-                f"main_proj_{c0}_{left}",
-                ic_tile_size=1024,
-                oc_tile_size=min(256, oc.stop - oc.start),
-                output_dtype=ax.bf16,
-                accumulation_dtype=ax.fp32,
-                prefetch_weights=True,
-                r=y_shared[:, oc],
-            )
-        publish(y_shared)
-
-        if t_sl.start < t_sl.stop:
-            rmsnorm(y_shared[t_sl], norm_v, eps=1e-20, r=y_shared[t_sl])
-        publish(y_shared)
-
-        for st in range(3):
-            kv_shared = ax.dsl.create_tensor((c_rows, 512), ax.bf16, ax.MemoryType.SHARED_OCM)
-            w_st = wkv_b[st : st + 1].reshape(512, wkv_b.shape[2])
-            s_st = skv_b[st : st + 1].reshape(512, skv_b.shape[2])
-            n_st = nkv_b[st : st + 1].reshape(512)
-            linear(
-                y_shared,
-                w_st[kv_oc],
-                s_st[kv_oc],
-                f"mtp_wkv_{c0}_{st}",
-                ic_tile_size=1024,
-                oc_tile_size=128,
-                output_dtype=ax.bf16,
-                accumulation_dtype=ax.fp32,
-                prefetch_weights=True,
-                r=kv_shared[:, kv_oc],
-            )
-            publish(kv_shared)
-            if t_sl.start < t_sl.stop:
-                g_sl = slice(c0 + t_sl.start, c0 + t_sl.stop)
-                kv_n = rmsnorm(kv_shared[t_sl], value(n_st), eps=1e-20)
-                if cos0 is not None and sin0 is not None:
-                    rotate(kv_n, value(cos0[g_sl]), value(sin0[g_sl]), r=kv_n)
-                ax.dsl.store(kv_n.reshape(1, t_sl.stop - t_sl.start, 512), r=out_mtp_kv[st : st + 1, g_sl, :])
-
-    return out_mtp_kv

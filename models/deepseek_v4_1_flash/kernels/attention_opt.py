@@ -15,7 +15,6 @@ from __future__ import annotations
 from itertools import chain, pairwise
 
 import numpy as np
-import torch
 import axnn.dsl as ax
 from ax_kernels.utils import rmsnorm, token_slice
 
@@ -282,15 +281,6 @@ def _attend_window_rows_opt(
         )
 
 
-def _attend_window_rows_fp32(
-    q, pos, sink, out, window, scales, swa, swa_scale, picks, lengths, slots, main, main_scale, decoded
-):
-    return _attend_window_rows_opt(
-        q, pos, sink, out, window, scales, swa, swa_scale, picks, lengths, slots, main, main_scale, decoded,
-        fp32_sink=True, shared_group=1,
-    )
-
-
 
 def _distributed_projection_pipelined(
     x,
@@ -309,14 +299,15 @@ def _distributed_projection_pipelined(
         for left in range(channels.start, channels.stop, 256):
             oc = slice(left, min(left + 256, channels.stop))
             dest = output[:, oc]
+            use_nmc = output.dtype == ax.bf16
             local = linear(
                 x,
                 weight[oc],
                 scale[oc],
                 name,
-                **hidden_projection_tiles(x.shape[-1]),
+                **{**hidden_projection_tiles(x.shape[-1]), "prezero_ic_accumulator": use_nmc},
                 output_dtype=output.dtype,
-                accumulation_dtype=ax.fp32,
+                accumulation_dtype=ax.bf16 if use_nmc else ax.fp32,
                 r=None if dest.memory_type == ax.MemoryType.DDR else dest,
             )
             if dest.memory_type == ax.MemoryType.DDR:
@@ -346,25 +337,37 @@ def _distributed_projection_pipelined(
                         sk = ax.dsl.load(sk)
                     yield reg_start, left, right, k, blocks, width, wk, sk
 
+    use_nmc = output.dtype == ax.bf16
+    zero_bf16 = ax.dsl.zeros((1,), ax.bf16) if use_nmc else None
     tiles = (cur for cur, _ in pairwise(chain(_tile_stream(), (None,))))
     dest = None
     acc = None
     for reg_start, left, right, k, blocks, width, wk, sk in tiles:
         if k == 0:
             dest = output[:, reg_start + left : reg_start + right]
-            acc = (
-                dest
-                if dest.dtype == ax.fp32 and dest.memory_type != ax.MemoryType.DDR
-                else ax.dsl.create_tensor(dest.shape, ax.fp32)
-            )
+            if use_nmc:
+                acc = dest if dest.memory_type != ax.MemoryType.DDR else ax.dsl.create_tensor(dest.shape, ax.bf16)
+                ax.dsl.expand(zero_bf16, shape=acc.shape, r=acc)
+            else:
+                acc = (
+                    dest
+                    if dest.dtype == ax.fp32 and dest.memory_type != ax.MemoryType.DDR
+                    else ax.dsl.create_tensor(dest.shape, ax.fp32)
+                )
         s2 = scale2_of(sk)
-        mm_kw = dict(transposed=True, w_scale=sk, output_dtype=ax.fp32, output_add_assign=k > 0, r=acc)
+        mm_kw = dict(
+            transposed=True,
+            w_scale=sk,
+            output_dtype=ax.bf16 if use_nmc else ax.fp32,
+            output_add_assign=True if use_nmc else (k > 0),
+            r=acc,
+        )
         if s2 is not None:
             mm_kw["w_scale2"] = s2
         ax.dsl.matmul(x[:, k * width : (k + 1) * width], wk, **mm_kw)
         if k == blocks - 1:
             if dest.memory_type == ax.MemoryType.DDR:
-                ax.dsl.store(acc if dest.dtype == ax.fp32 else ax.dsl.cast(acc, dtype=dest.dtype), r=dest)
+                ax.dsl.store(acc if acc.dtype == dest.dtype else ax.dsl.cast(acc, dtype=dest.dtype), r=dest)
             elif acc is not dest:
                 ax.dsl.cast(acc, dtype=dest.dtype, r=dest)
 
@@ -388,9 +391,9 @@ def _project_context_pipelined(
             soa[cols],
             "wo_a",
             output_dtype=ax.bf16,
-            accumulation_dtype=ax.fp32,
+            accumulation_dtype=ax.bf16,
             oc_tile_size=256,
-            **hidden_projection_tiles(local_context.shape[-1]),
+            **{**hidden_projection_tiles(local_context.shape[-1]), "prezero_ic_accumulator": True},
             r=latent[:, cols],
         )
     publish(latent)
@@ -1035,100 +1038,3 @@ def dsv41_coarse_to_fine_indexer_64k_c4(
             ax.dsl.move(picked.reshape(1, top_k), r=flat_idx[r_i : r_i + 1])
         ax.dsl.store(flat_idx, r=top_tokens_out)
     return top_pages_out, top_tokens_out
-
-
-def coarse_to_fine_indexer_reference(
-    q_idx: torch.Tensor,
-    fine_k: torch.Tensor,
-    *,
-    page_size: int = 64,
-    keep_pages: int = 256,
-    top_k: int = 512,
-) -> tuple[torch.Tensor, torch.Tensor, float]:
-    """PyTorch reference + exact recall vs brute-force 64K Top-512."""
-    n_pages = fine_k.shape[0]
-    coarse_k = fine_k.float().mean(dim=1).to(fine_k.dtype)
-    c_scores = q_idx.float() @ coarse_k.float().T
-    top_pages = c_scores.topk(keep_pages, dim=-1).indices  # [T, keep_pages]
-    sel_k = fine_k[top_pages[0]].reshape(-1, fine_k.shape[-1]).float()
-    f_scores = q_idx.float() @ sel_k.T
-    f_idx = f_scores.topk(top_k, dim=-1).indices
-    g_tok = top_pages[0][f_idx // page_size] * page_size + (f_idx % page_size)
-    # Exact brute-force Top-512 for recall measurement
-    all_scores = q_idx.float() @ fine_k.reshape(-1, fine_k.shape[-1]).float().T
-    exact_top = all_scores.topk(top_k, dim=-1).indices
-    recalls = []
-    for r in range(q_idx.shape[0]):
-        s_got = set(g_tok[r].tolist())
-        s_ref = set(exact_top[r].tolist())
-        recalls.append(len(s_got & s_ref) / float(top_k))
-    return top_pages.to(torch.int32), g_tok.to(torch.int32), sum(recalls) / len(recalls)
-
-
-
-@ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=True)
-def dsv41_split_kv_lse_merge_c4(
-    q_lat,
-    k_pages,
-    v_pages,
-    out_attn,
-    scale_f32: float = 0.0883883476,
-):
-    """Qwen3.6 Method #6/#7 adapted to DSV4.1 (kv_head=1): 4-Core Batch-Hoisted Split-KV + Online LSE.
-
-    Each core reads ONLY its strided 1/4 slice of historical KV pages (4x less DDR KV traffic,
-    0 cross-core barriers inside the page loop), followed by 1 single SHARED_OCM online LSE merge.
-    Shapes:
-      q_lat:    [T, H, D] BF16 (T <= 16, H = local heads e.g. 16, D = 128)
-      k_pages:  [N_pages, P, D] BF16 (N_pages divisible by 4, e.g. 1024 x 64 = 64K ctx)
-      v_pages:  [N_pages, P, D] BF16
-      out_attn: [T, H, D] BF16
-    """
-    rows, heads, dim = q_lat.shape
-    n_pages, page_sz, _ = k_pages.shape
-    core = ax.program_id(0)
-    assert ax.num_programs(0) == 4 and n_pages % 4 == 0
-
-    q_flat = ax.dsl.cast(ax.dsl.load(q_lat).reshape(rows * heads, dim), dtype=ax.bf16)
-    qh = rows * heads
-    acc_loc = ax.dsl.full((qh, dim), ax.fp32, fill_value=0.0)
-    max_loc = ax.dsl.full((qh, 1), ax.fp32, fill_value=-1e30)
-    sum_loc = ax.dsl.full((qh, 1), ax.fp32, fill_value=0.0)
-    sc_t = ax.dsl.full((1,), ax.fp32, fill_value=scale_f32)
-
-    # Zero cross-core barriers inside loop: core c owns pages [c, c+4, c+8, ...]
-    for p in range(core, n_pages, 4):
-        kp = ax.dsl.load(k_pages[p : p + 1]).reshape(page_sz, dim)
-        vp = ax.dsl.load(v_pages[p : p + 1]).reshape(page_sz, dim)
-        scores = ax.dsl.mul(ax.dsl.matmul(q_flat, kp, transposed=True, output_dtype=ax.fp32), sc_t, output_dtype=ax.fp32)
-        p_max = ax.dsl.max(scores, dim=-1, keepdim=True)
-        new_max = ax.dsl.maximum(max_loc, p_max, output_dtype=ax.fp32)
-        alpha = ax.dsl.exp(ax.dsl.sub(max_loc, new_max, output_dtype=ax.fp32), output_dtype=ax.fp32)
-        w = ax.dsl.exp(ax.dsl.sub(scores, new_max, output_dtype=ax.fp32), output_dtype=ax.fp32)
-        p_sum = ax.dsl.sum(w, dim=-1, keepdim=True, output_dtype=ax.fp32)
-        pv = ax.dsl.matmul(ax.dsl.cast(w, dtype=ax.bf16), vp, output_dtype=ax.fp32)
-        acc_loc = ax.dsl.add(ax.dsl.mul(acc_loc, alpha, output_dtype=ax.fp32), pv, output_dtype=ax.fp32)
-        sum_loc = ax.dsl.add(ax.dsl.mul(sum_loc, alpha, output_dtype=ax.fp32), p_sum, output_dtype=ax.fp32)
-        max_loc = new_max
-
-    # Single hoisted SHARED_OCM exchange + numerically stable online LSE merge across 4 cores
-    sh_max = ax.dsl.create_tensor((4, qh, 1), ax.fp32, ax.MemoryType.SHARED_OCM)
-    sh_sum = ax.dsl.create_tensor((4, qh, 1), ax.fp32, ax.MemoryType.SHARED_OCM)
-    sh_acc = ax.dsl.create_tensor((4, qh, dim), ax.fp32, ax.MemoryType.SHARED_OCM)
-    ax.dsl.move(max_loc.reshape(1, qh, 1), r=sh_max[core : core + 1])
-    ax.dsl.move(sum_loc.reshape(1, qh, 1), r=sh_sum[core : core + 1])
-    ax.dsl.move(acc_loc.reshape(1, qh, dim), r=sh_acc[core : core + 1])
-    publish(sh_max, sh_sum, sh_acc)
-
-    qh_sl = token_slice(core, 4, qh)
-    if qh_sl.stop > qh_sl.start:
-        g_max = ax.dsl.max(sh_max[:, qh_sl, :], dim=0)
-        m_num = ax.dsl.full((qh_sl.stop - qh_sl.start, dim), ax.fp32, fill_value=0.0)
-        m_den = ax.dsl.full((qh_sl.stop - qh_sl.start, 1), ax.fp32, fill_value=0.0)
-        for c in range(4):
-            w_c = ax.dsl.exp(ax.dsl.sub(sh_max[c : c + 1, qh_sl, :].reshape(qh_sl.stop - qh_sl.start, 1), g_max, output_dtype=ax.fp32), output_dtype=ax.fp32)
-            m_den = ax.dsl.add(m_den, ax.dsl.mul(sh_sum[c : c + 1, qh_sl, :].reshape(qh_sl.stop - qh_sl.start, 1), w_c, output_dtype=ax.fp32), output_dtype=ax.fp32)
-            m_num = ax.dsl.add(m_num, ax.dsl.mul(sh_acc[c : c + 1, qh_sl, :].reshape(qh_sl.stop - qh_sl.start, dim), w_c, output_dtype=ax.fp32), output_dtype=ax.fp32)
-        merged = ax.dsl.cast(ax.dsl.div(m_num, m_den, output_dtype=ax.fp32), dtype=ax.bf16)
-        ax.dsl.store(merged, r=out_attn.reshape(qh, dim)[qh_sl])
-    return out_attn

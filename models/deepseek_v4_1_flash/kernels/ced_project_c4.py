@@ -14,7 +14,7 @@ from __future__ import annotations
 import axnn.dsl as ax
 from ax_kernels.utils import linear, rmsnorm, token_slice
 from ax_kernels.deepseek_v4_1_flash_c4.attention_ops import rotate
-from ax_kernels.deepseek_v4_1_flash_c4.common import publish, scalar, value
+from ax_kernels.deepseek_v4_1_flash_c4.common import publish, value
 
 
 @ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=True)

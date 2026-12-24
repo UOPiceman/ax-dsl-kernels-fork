@@ -34,10 +34,7 @@ from axnn.yamain.neu_wrapper import wrap
 from ax_kernels.deepseek_v4_1_flash_c4.workload import describe_layer
 
 from models.deepseek_v4_1_flash.kernels.attention_batched_opt import attention_batched_opt
-from models.deepseek_v4_1_flash.kernels.attention_prefill_opt import (
-    attention_prefill_opt,
-    attention_prefill_swa256_opt,
-)
+from models.deepseek_v4_1_flash.kernels.attention_prefill_opt import attention_prefill_swa256_opt
 from models.deepseek_v4_1_flash.kernels.attention_prefill_v2_opt import (
     attention_prefill_v2_opt,
 )

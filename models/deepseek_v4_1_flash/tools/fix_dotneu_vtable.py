@@ -2,8 +2,6 @@
 """Workaround for flatbuffers 25.9.23 Builder.WriteVtable bug (missing objectSize in vtKey)."""
 from __future__ import annotations
 
-import argparse
-import hashlib
 import os
 import struct
 import subprocess

@@ -18,9 +18,9 @@ Zero `ax.dsl.nonzero` usage; zero edits to `npu-codebase`.
 
 from __future__ import annotations
 
-import os
 import numpy as np
 import axnn.dsl as ax
+from axnn.opset import datatype
 from ax_kernels.utils import rmsnorm, token_slice
 
 from .linear_opt import (
@@ -35,18 +35,10 @@ from ax_kernels.deepseek_v4_1_flash_c4.attention_ops import (
     prefix_ids,
     ring_slots,
     rotate,
-    sparse_context,
     valid_ids,
     window_mask,
 )
-from ax_kernels.deepseek_v4_1_flash_c4.cache import (
-    decode_fp4,
-    decode_swa,
-    encode_fp4,
-    encode_swa,
-    gather_main,
-    rounded_index_query,
-)
+from ax_kernels.deepseek_v4_1_flash_c4.cache import rounded_index_query
 from ax_kernels.deepseek_v4_1_flash_c4.common import (
     begin_branch,
     hidden_projection_tiles,
@@ -57,11 +49,17 @@ from ax_kernels.deepseek_v4_1_flash_c4.common import (
 )
 from .linear_opt import linear
 
+from .indexer_verify import select_positions_coop_verify
+from .kv_native import (
+    maybe_preload_main_scale_shocm,
+    native_sparse_attention_row,
+    quantize_index_mxfp4,
+    quantize_main_nvfp4,
+    quantize_swa_mxfp8,
+)
 from .attention_opt import (
     _distributed_projection_pipelined,
     _project_context_pipelined,
-    _sparse_context_bf16_single_exp,
-    _sparse_context_fp32,
 )
 from .mhc_opt import mhc_ksplit_begin
 
@@ -79,8 +77,15 @@ def _score_tile_batched(query, head_weight, base_offset, cache, scales, ids, val
         keys = ax.dsl.index_select(cache, phys[part], dim=0)
         scale = ax.dsl.index_select(scales, phys[part], dim=0)
         if cache.dtype == ax.uint8:
-            keys, scale = decode_fp4(keys, scale, 32), None
-        dot = linear(query, keys, scale, "index_score", output_dtype=ax.fp32)
+            dot = ax.dsl.matmul(
+                query,
+                keys.view(datatype.mxfp4_x2),
+                w_scale=scale.view(ax.mxe8m0),
+                transposed=True,
+                output_dtype=ax.fp32,
+            )
+        else:
+            dot = linear(query, keys, scale, "index_score", output_dtype=ax.fp32)
         ax.dsl.sum(
             ax.dsl.maximum(dot, scalar(0)) * head_weight.reshape(-1, 1),
             dim=0,
@@ -308,8 +313,8 @@ def _append_source_batched(
         cos_v, sin_v = value(ccos), value(csin)
         rotate(key, cos_v, sin_v, r=key)
         rotate(latent, cos_v, sin_v, r=latent)
-        kp, kf = encode_fp4(key, 32)
-        mp, mf = encode_fp4(latent, 16)
+        kp, kf = quantize_index_mxfp4(key)
+        mp, mf = quantize_main_nvfp4(latent)
         dest = value(main_write_dest)
         for data, cache in ((kp, index), (kf, ks), (mp, main), (mf, ms)):
             ax.dsl.select_scatter(data, dest, dim=0, r=cache)
@@ -321,7 +326,7 @@ def _update_window_batched(raw, norm, cosine, sine, swa_write_dest, owner, swa, 
     if owner.start < owner.stop:
         kv = rmsnorm(raw[owner], value(norm), eps=1e-20)
         rotate(kv, cosine, sine, r=kv)
-        payload, scale = encode_swa(kv)
+        payload, scale = quantize_swa_mxfp8(kv)
         dest = value(swa_write_dest[owner])
         ax.dsl.select_scatter(payload, dest, dim=0, r=swa)
         ax.dsl.select_scatter(scale, dest, dim=0, r=swa_scale)
@@ -341,20 +346,12 @@ def _attend_window_rows_batched(
     lengths,
     main,
     main_scale,
-    *,
-    fp32_sink: bool = True,
-    single_exp_bf16: bool = True,
 ):
-    """Per-row strictly sequence-isolated sparse attention over SWA-128 + K compressed main slots."""
-    loc_rows, heads, width = q.shape
+    """Per-row strictly sequence-isolated native sparse attention over SWA-128 + K compressed main slots."""
+    loc_rows = q.shape[0]
     k = picks.shape[-1] if picks is not None else 0
-    ctx_fn = (
-        _sparse_context_fp32
-        if fp32_sink
-        else (_sparse_context_bf16_single_exp if single_exp_bf16 else sparse_context)
-    )
     swa_offsets = ax.dsl.from_numpy(np.arange(-127, 1, dtype=np.int32))
-    decoded = None
+    sink_bf16 = ax.dsl.cast(sink, dtype=ax.bf16) if sink.dtype != ax.bf16 else sink
 
     for r in range(loc_rows):
         p_r = pos[r : r + 1]
@@ -366,28 +363,23 @@ def _attend_window_rows_batched(
             ring_slots(ax.dsl.maximum(hist_pos, scalar(0, ax.int32)), SWA_RING_CAP),
             output_dtype=ax.int32,
         )
+        sw_fp8 = ax.dsl.index_select(swa, ring, dim=0)
+        sw_sc = ax.dsl.index_select(swa_scale, ring, dim=0)
         if not k:
-            keys = ax.dsl.create_tensor((128, width), ax.bf16)
-            decode_swa(
-                ax.dsl.index_select(swa, ring, dim=0),
-                ax.dsl.index_select(swa_scale, ring, dim=0),
-                r=keys,
+            native_sparse_attention_row(
+                q[r : r + 1], None, sw_fp8, sw_sc, None, None, valid_swa, sink_bf16, out_r=out[r : r + 1]
             )
-            ctx_fn(q[r : r + 1], keys, valid_swa, sink, r=out[r : r + 1])
         else:
-            keys = ax.dsl.create_tensor((128 + k, width), ax.bf16)
-            decode_swa(
-                ax.dsl.index_select(swa, ring, dim=0),
-                ax.dsl.index_select(swa_scale, ring, dim=0),
-                r=keys[:128],
-            )
             ids = picks[r : r + 1].reshape(-1)
             safe_mask = valid_ids(ids, lengths[r : r + 1])
             mb_r = main_base_owner[r : r + 1]
             phys = ax.dsl.add(ax.dsl.mul(ids, safe_mask, output_dtype=ax.int32), mb_r, output_dtype=ax.int32)
-            gather_main(main, main_scale, phys, decoded, r=keys[128:])
+            m_pay = ax.dsl.index_select(main, phys, dim=0)
+            m_sc = ax.dsl.index_select(main_scale, phys, dim=0)
             valid_all = ax.dsl.concat(valid_swa, safe_mask.reshape(1, k), dim=1)
-            ctx_fn(q[r : r + 1], keys, valid_all, sink, r=out[r : r + 1])
+            native_sparse_attention_row(
+                q[r : r + 1], None, sw_fp8, sw_sc, m_pay, m_sc, valid_all, sink_bf16, out_r=out[r : r + 1]
+            )
 
 
 @ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=True)
@@ -541,11 +533,55 @@ def attention_batched_opt(
         causal = index_quotient(pos + scalar(1, ax.int32), ratio)
         lengths = causal if valid_lengths is None else ax.dsl.minimum(value(valid_lengths[owner]), causal)
 
+    k_sel_pre = selected.shape[-1] if computes_index else 0
+    bk_sel_pre = blocks.shape[-1] if (computes_index and mode == "publish" and blocks is not None) else 0
+    rank_blk_pre = bool(bk_sel_pre and int(cap_per_seq) > 8 * bk_sel_pre)
+    tile_pre = BYTE_INDEX_TILE if (computes_index and index.dtype == ax.uint8) else INDEX_TILE
+    tile_pre = min(tile_pre, 1 << max(3, (int(cap_per_seq) - 1).bit_length())) if computes_index else 0
+    fits_direct = mode != "reindex" and int(cap_per_seq) <= k_sel_pre and not rank_blk_pre
+    fits_single_tile = mode in ("full", "publish", "reindex") and int(cap_per_seq) <= tile_pre and not rank_blk_pre
+    uses_range_pre = computes_index and (not fits_direct) and (not fits_single_tile)
+    use_coop_verify = (
+        computes_index
+        and rows <= 8
+        and mode in ("full", "publish")
+        and uses_range_pre
+    )
+
     picks = None
-    if computes_index and start < end:
+    if use_coop_verify:
+        ih = wh.shape[0]
+        idim = index_query.shape[-1] // ih
+        iq_sh = ax.dsl.create_tensor((rows, ih, idim), index_query.dtype, ax.MemoryType.SHARED_OCM)
+        iw_sh = ax.dsl.create_tensor((rows, ih), ax.fp32, ax.MemoryType.SHARED_OCM)
+        if start < end:
+            loc_n = end - start
+            q_loc = ax.dsl.create_tensor(index_query[owner].shape, index_query.dtype)
+            ax.dsl.move(index_query[owner], r=q_loc)
+            q_loc_3d = q_loc.reshape(loc_n, ih, idim)
+            q_rot = rounded_index_query(rotate(q_loc_3d, cosine, sine, r=q_loc_3d))
+            ax.dsl.move(q_rot, r=iq_sh[owner])
+            iw_loc = linear(
+                layer_input[owner], wh, sh, "head_weight",
+                output_dtype=ax.fp32, oc_tile_size=256,
+                **hidden_projection_tiles(layer_input.shape[-1]),
+            ) * scalar((idim * ih) ** -0.5)
+            ax.dsl.move(iw_loc, r=iw_sh[owner])
+        publish(iq_sh, iw_sh)
+        all_causal = index_quotient(value(positions) + scalar(1, ax.int32), ratio)
+        all_lens = all_causal if valid_lengths is None else ax.dsl.minimum(value(valid_lengths), all_causal)
+        global_max_len = ax.dsl.max(all_lens, dim=0, keepdim=True)
+        base0 = value(main_base[:1])
+        picks = select_positions_coop_verify(
+            iq_sh, iw_sh, base0, all_lens, global_max_len, int(cap_per_seq),
+            index, index_scale, blocks, selected, mode, owner,
+        )
+    elif computes_index and start < end:
         loc_n = end - start
         ih = wh.shape[0]
-        queries = index_query[owner].reshape(loc_n, ih, -1)
+        queries_loc = ax.dsl.create_tensor(index_query[owner].shape, index_query.dtype)
+        ax.dsl.move(index_query[owner], r=queries_loc)
+        queries = queries_loc.reshape(loc_n, ih, -1)
         iq = rounded_index_query(rotate(queries, cosine, sine, r=queries))
         iw = linear(
             layer_input[owner], wh, sh, "head_weight",
@@ -566,12 +602,7 @@ def attention_batched_opt(
         all_causal = index_quotient(value(positions) + scalar(1, ax.int32), ratio)
         all_lens = all_causal if valid_lengths is None else ax.dsl.minimum(value(valid_lengths), all_causal)
         global_max_len = ax.dsl.max(all_lens, dim=0, keepdim=True)
-        use_compact_loop = (
-            os.environ.get("AX_ATTN_COMPACT_LONGCTX", "1") != "0"
-            and loc_n >= 8
-            and uses_range_chk
-            and (rows % 4 == 0)
-        )
+        use_compact_loop = loc_n >= 8 and uses_range_chk and (rows % 4 == 0)
         if use_compact_loop:
             # Compact 1-body range loop for T=64 ctx>=16K: avoids 16x unrolled dynamic-range bloat (5.5 MB -> <0.9 MB)
             # and guarantees identical 4-core lockstep EUChunk structure across CORE0..CORE3.
@@ -643,7 +674,7 @@ def attention_batched_opt(
                 )
             ax.dsl.store(picks, r=selected[owner])
 
-    if computes_index:
+    if computes_index and not use_coop_verify:
         max_loc_n = (rows + 3) // 4
         my_loc_n = max(0, end - start)
         if my_loc_n < max_loc_n:
@@ -669,14 +700,18 @@ def attention_batched_opt(
     _proj(normalized_q, wqb, sqb, raw_query, "q")
     publish(raw_query)
 
-    context_heads = raw_query.reshape(rows, heads, dim)
+    raw_q_heads = raw_query.reshape(rows, heads, dim)
+    context_heads = ax.dsl.create_tensor((rows, heads, dim), ax.bf16, ax.MemoryType.SHARED_OCM)
+    main_scale_use = (
+        maybe_preload_main_scale_shocm(main_scale, core)
+        if (rows >= 32 and mode != "swa" and main_scale is not None)
+        else main_scale
+    )
     if start < end:
-        head_rows = context_heads[owner]
-        q = ax.dsl.mul(head_rows, scalar(dim**-0.5), output_dtype=ax.bf16, r=head_rows)
+        # Compute in private LOCAL_OCM to avoid 4-core SHARED_OCM contention & round-2 WAR cycles.
+        q = ax.dsl.mul(raw_q_heads[owner], scalar(dim**-0.5), output_dtype=ax.bf16)
         rotate(q, cosine, sine, r=q)
         head_sink = value(sink)
-        fp32_sink = head_sink.dtype == ax.fp32
-        head_sink_bf16 = ax.dsl.cast(head_sink, dtype=ax.bf16) if not fp32_sink else head_sink
         if mode == "swa":
             picks_use = None
             lengths_use = None
@@ -694,18 +729,17 @@ def attention_batched_opt(
             pos,
             value(swa_base[owner]),
             mb_use,
-            head_sink if fp32_sink else head_sink_bf16,
-            head_rows,
+            head_sink,
+            q,
             swa,
             swa_scale,
             picks_use,
             lengths_use,
             main,
-            main_scale,
-            fp32_sink=fp32_sink,
-            single_exp_bf16=w2_auto,
+            main_scale_use,
         )
-        rotate(head_rows, cosine, sine, inverse=True, r=head_rows)
+        rotate(q, cosine, sine, inverse=True, r=q)
+        ax.dsl.move(q, r=context_heads[owner])
 
     publish(context_heads)
     if opt_prefetch_proj:

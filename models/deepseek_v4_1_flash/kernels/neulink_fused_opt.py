@@ -87,50 +87,51 @@ def neulink_all_reduce_pingpong_bf16(
         q2 = flat[2:3, :]
         q3 = flat[3:4, :]
 
-    if ax.program_id(0) != 0:
-        return partial
+    if ax.program_id(0) == 0:
+        if parity == "even":
+            curr_s1_b, curr_s1_a, curr_s2_b, curr_s2_a = even_s1_b, even_s1_a, even_s2_b, even_s2_a
+            prev_s1_b, prev_s1_a, prev_s2_b, prev_s2_a = odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a
+        else:
+            curr_s1_b, curr_s1_a, curr_s2_b, curr_s2_a = odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a
+            prev_s1_b, prev_s1_a, prev_s2_b, prev_s2_a = even_s1_b, even_s1_a, even_s2_b, even_s2_a
 
-    if parity == "even":
-        curr_s1_b, curr_s1_a, curr_s2_b, curr_s2_a = even_s1_b, even_s1_a, even_s2_b, even_s2_a
-        prev_s1_b, prev_s1_a, prev_s2_b, prev_s2_a = odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a
-    else:
-        curr_s1_b, curr_s1_a, curr_s2_b, curr_s2_a = odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a
-        prev_s1_b, prev_s1_a, prev_s2_b, prev_s2_a = even_s1_b, even_s1_a, even_s2_b, even_s2_a
+        # Stream 0: Block B (quarters 2, 3), Round 1 = PAIRS_03_12, Round 2 = PAIRS_01_23.
+        # Stream 1: Block A (quarters 0, 1), Round 1 = PAIRS_01_23, Round 2 = PAIRS_03_12.
+        st_b, st_a = streams if streams is not None else (ax.parallel.stream(), ax.parallel.stream())
+        for st, (first, second), owners, rounds in (
+            (
+                st_b,
+                (q2, q3),
+                (0, 2),
+                ((PAIRS_03_12, curr_s1_b, prev_s1_b), (PAIRS_01_23, curr_s2_b, prev_s2_b)),
+            ),
+            (
+                st_a,
+                (q0, q1),
+                (1, 3),
+                ((PAIRS_01_23, curr_s1_a, prev_s1_a), (PAIRS_03_12, curr_s2_a, prev_s2_a)),
+            ),
+        ):
+            owned = first if rank in owners else second
+            # 32B (16 x BF16) contiguous 32B-aligned anchor inside `owned` for NPU->NeuLink barrier.
+            anchor = owned[0:1, :16]
+            with st:
+                # Local 32B self-copy (c2c_en=0) forces this subchannel to wait for ALL 4 NPU cores'
+                # published writes to `partial` BEFORE firing curr_sig=1 to the peer chip!
+                ax.parallel.shmem_put(dst=anchor, src=anchor, pe=rank)
+                for peers, curr_sig, prev_sig in rounds:
+                    peer = peers[rank]
+                    ax.parallel.shmem_signal_update(curr_sig, 1, ax.SigOp.SET, peer)
+                    ax.parallel.signal_wait(curr_sig, 1)
+                    # Race-free in-graph local reset of previous bank's corresponding signal (c2c_en=0, val=0)
+                    ax.parallel.shmem_signal_update(prev_sig, 0, ax.SigOp.SET, rank)
+                    _emit_chunked_get_acc_put(owned, peer, chunk_rows)
+                    ax.parallel.shmem_signal_update(curr_sig, 2, ax.SigOp.SET, peer)
+                    ax.parallel.signal_wait(curr_sig, 2)
 
-    # Stream 0: Block B (quarters 2, 3), Round 1 = PAIRS_03_12, Round 2 = PAIRS_01_23.
-    # Stream 1: Block A (quarters 0, 1), Round 1 = PAIRS_01_23, Round 2 = PAIRS_03_12.
-    st_b, st_a = streams if streams is not None else (ax.parallel.stream(), ax.parallel.stream())
-    for st, (first, second), owners, rounds in (
-        (
-            st_b,
-            (q2, q3),
-            (0, 2),
-            ((PAIRS_03_12, curr_s1_b, prev_s1_b), (PAIRS_01_23, curr_s2_b, prev_s2_b)),
-        ),
-        (
-            st_a,
-            (q0, q1),
-            (1, 3),
-            ((PAIRS_01_23, curr_s1_a, prev_s1_a), (PAIRS_03_12, curr_s2_a, prev_s2_a)),
-        ),
-    ):
-        owned = first if rank in owners else second
-        # 32B (16 x BF16) contiguous 32B-aligned anchor inside `owned` for NPU->NeuLink barrier.
-        anchor = owned[0:1, :16]
-        with st:
-            # Local 32B self-copy (c2c_en=0) forces this subchannel to wait for ALL 4 NPU cores'
-            # published writes to `partial` BEFORE firing curr_sig=1 to the peer chip!
-            ax.parallel.shmem_put(dst=anchor, src=anchor, pe=rank)
-            for peers, curr_sig, prev_sig in rounds:
-                peer = peers[rank]
-                ax.parallel.shmem_signal_update(curr_sig, 1, ax.SigOp.SET, peer)
-                ax.parallel.signal_wait(curr_sig, 1)
-                # Race-free in-graph local reset of previous bank's corresponding signal (c2c_en=0, val=0)
-                ax.parallel.shmem_signal_update(prev_sig, 0, ax.SigOp.SET, rank)
-                _emit_chunked_get_acc_put(owned, peer, chunk_rows)
-                ax.parallel.shmem_signal_update(curr_sig, 2, ax.SigOp.SET, peer)
-                ax.parallel.signal_wait(curr_sig, 2)
-
+    # All 4 cores advance pub/sub epoch after NeuLink completes so Cores 1..3 loads of `partial[owner]`
+    # have a strictly newer epoch than Core 0 NeuLink writes (prevents spurious WAR edges in axnn_w10).
+    publish(partial)
     return partial
 
 

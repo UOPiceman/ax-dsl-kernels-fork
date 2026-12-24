@@ -119,6 +119,11 @@ def _next_pow2(n: int) -> int:
 def _kv_cap_per_seq(context_len: int, ratio: int, max_bucket: int = 256) -> int:
     if ratio <= 0:
         return 256
+    # Match dsv41_kv_pool_capacity (dsv41_plan.cpp): exact pow2 for >=64K prevents
+    # 256K main_rows=8*524288+1 -> 4,194,305*512 > INT32_MAX signed index overflow.
+    exact_pow2 = os.environ.get("GGML_AXERA_KV_EXACT_POW2", "1") != "0"
+    if exact_pow2 and context_len >= 65536 and (context_len & (context_len - 1)) == 0:
+        return max(8, context_len // ratio)
     return _next_pow2((context_len + max_bucket) // ratio)
 
 
@@ -331,7 +336,7 @@ def compile_one(task: dict) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--stage", choices=["gate0", "smoke1", "stage1", "stage2_t4", "stage2_t1_t6", "stage2_all", "all"], required=True)
+    ap.add_argument("--stage", choices=["gate0", "smoke1", "stage1", "stage2_t4", "stage2_w10", "stage2_t1_t6", "stage2_all", "all"], required=True)
     ap.add_argument("--precision", choices=["native", "hybrid4", "mxfp4", "nvfp4"], default="native")
     ap.add_argument("--context-len", type=int, default=4096)
     ap.add_argument("--max-slots", type=int, default=8)
@@ -378,6 +383,8 @@ def main():
         add_mtp([5, 20, 40])
     elif args.stage == "stage2_t4":
         add_sb(list(SB_TEMPLATES.keys()), [4])
+    elif args.stage == "stage2_w10":
+        add_sb(list(SB_TEMPLATES.keys()), [1, 4, 8])
     elif args.stage == "stage2_t1_t6":
         add_sb(list(SB_TEMPLATES.keys()), [1, 6])
     elif args.stage == "stage2_all":
