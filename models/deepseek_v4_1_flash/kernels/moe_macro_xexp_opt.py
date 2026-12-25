@@ -1,4 +1,4 @@
-"""P1 Wave-8: Lockstep 4-Core Cross-Expert T=2048 Macro-Prefill MoE (TP4-MoE-v2).
+"""P1 Lockstep 4-Core Cross-Expert T=2048 Macro-Prefill MoE (TP4-MoE-v2).
 
 Two-phase lockstep cross-expert design fitting 100% in AX8860 OCM (0 B extra weight/DDR CMM):
   Phase 1 (Cross-Expert Gate+Up): each core c processes its own job (4*r + c) with FULL inter=576

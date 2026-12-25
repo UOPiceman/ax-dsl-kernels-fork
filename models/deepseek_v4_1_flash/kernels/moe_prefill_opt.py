@@ -5,7 +5,7 @@ by compacting each local expert's active token rows via DAU topk (`_compact_acti
 `ax.dsl.nonzero` usage) before slicing into `lanes` chunks. At T=128 (avg 2.0 tok/expert) and T=256
 (avg 4.0 tok/expert), >99% of active experts load their 18.8 MB MXFP4 weights EXACTLY ONCE per chunk.
 
-Kept in a dedicated module so `moe_opt.py` AST and all existing Wave-3 T=8/16/32 AOT keys stay untouched.
+Kept in a dedicated module so `moe_opt.py` AST and all existing T=8/16/32 AOT keys stay untouched.
 """
 
 from __future__ import annotations

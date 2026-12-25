@@ -1,4 +1,4 @@
-"""Wave-10 Direct-Row Zero-Scatter High-MBU Verify MoE for DeepSeek-V4.1-Flash (T <= 8, NVFP4-G16).
+"""Direct-Row Zero-Scatter High-MBU Verify MoE for DeepSeek-V4.1-Flash (T <= 8, NVFP4-G16).
 
 Combines MR !10033 88% MBU verify design with AX8860 hardware Red Lines I2 & R-06:
   1. Keeps DAU `topk` (`_compact_active_indices`) for active-expert compaction (ZERO `nonzero`).

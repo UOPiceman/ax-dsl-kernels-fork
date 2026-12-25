@@ -144,8 +144,7 @@ def _attend_window_rows_opt(
 ):
     """Sparse attention over SWA-128 + K selected compressed KV rows.
 
-    Phase 2.3 + Wave 2 P0-2:
-      - When `shared_group > 1` (DSpark-4/5 shared-index verify groups), deduplicates `gather_main`
+    Phase 2.3 +       - When `shared_group > 1` (DSpark-4/5 shared-index verify groups), deduplicates `gather_main`
         to 1x per group AND (when `batch_qk_pv=True` and `window is not None`) batches all `g` rows
         into a single unified `[127 + g + K, D]` QK^T + PV matmul with exact per-row causal masks
         (4x KV reuse in CONV, 74% less SWA move, 4x smaller microcode -> N0 bit-exact).
@@ -160,7 +159,7 @@ def _attend_window_rows_opt(
     k = picks.shape[-1] if picks is not None else 0
     ctx_fn = _sparse_context_fp32 if fp32_sink else (_sparse_context_bf16_single_exp if single_exp_bf16 else sparse_context)
 
-    # Wave 2 P0-2 fast path: Batched union-window QK/PV for SWA (k==0) and DSpark shared-index groups (k>0)
+    # fast path: Batched union-window QK/PV for SWA (k==0) and DSpark shared-index groups (k>0)
     if batch_qk_pv and window is not None:
         if k == 0 and rows >= 2:
             if scales is not None:
@@ -523,7 +522,7 @@ def attention_opt(
     sliced_queries = main_rows != rows
     short_prefill = not (verify or large_prefill)
     is_native_attn = wqb.dtype == ax.fp8_e4m3
-    # RBA-verified Wave-2 auto-gate (explicit bool overrides; False cleanly falls back):
+    # RBA-verified auto-gate (explicit bool overrides; False cleanly falls back):
     #   - MXFP4 T>=16 (all modes): -0.316 ~ -0.321 ms/layer (cos >= 0.999991)
     #   - Native SWA/Reuse (all T): -0.078 ~ -0.139 ms/layer (cos >= 0.999992)
     #   - Explicitly OFF on MXFP4 T<=8 and Native full/publish/reindex (zero regression).

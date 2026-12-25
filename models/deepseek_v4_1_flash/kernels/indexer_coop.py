@@ -1,4 +1,4 @@
-"""Wave-10 V3-C 4-Core Cooperative SHARED_OCM Prefill Sparse Indexer (MR !10033 architecture).
+"""4-Core Cooperative SHARED_OCM Prefill Sparse Indexer.
 
 Replaces per-core 8-block redundant DDR index loads (32x DDR traffic) and serial row-by-row
 `_merge_scores` with:

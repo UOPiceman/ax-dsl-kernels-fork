@@ -13,7 +13,7 @@ Key Prefill optimizations over `attention_batched_opt`:
        1.0x SWA decode, 1.0x gather_main, 1.0x WoA (ic_tile=512 OCM streaming), 1.0x WoB!
   3. Optional `opt_preselected=True` for 2-stage C2F sparse indexing at 32K/64K/128K/256K context.
 
-Kept in a dedicated module so `attention_batched_opt.py` AST and Wave-3 T=8/16/32 keys stay untouched.
+Kept in a dedicated module so `attention_batched_opt.py` AST and T=8/16/32 keys stay untouched.
 """
 
 from __future__ import annotations

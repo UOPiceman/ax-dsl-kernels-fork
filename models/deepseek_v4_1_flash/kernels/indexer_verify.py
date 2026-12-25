@@ -1,4 +1,4 @@
-"""Wave-10 4-Core Cooperative Multi-Row Verify Indexer (T <= 8, ctx >= 16K).
+"""4-Core Cooperative Multi-Row Verify Indexer (T <= 8, ctx >= 16K).
 
 Eliminates 4x (T=4) / 8x (T=8) redundant DDR key scans and 3-core idle time (T=1)
 in `attention_batched_opt` for single-sequence decode/verify (`L2/L8/L14/L20`).

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave-9 P4c: Compile all 6 Native-FP4 SP4 Replicated 64-Head Attention + Fused FFN Prep kernels.
+"""Compile all 6 Native-FP4 SP4 Replicated 64-Head Attention + Fused FFN Prep kernels.
 
 Combines:
   - Hardware-native FP4 (`float4_e2m1fn_x2` + `float8_e8m0fnu`) `main` + `index` KV (full FP32 scores/softmax)
@@ -74,7 +74,7 @@ def compile_one(out_dir_str: str, layer: int, mode_tag: str, with_carry: bool, k
 
     target_fn = attention_prefill_swa256_opt.func if mode == "swa" else attention_prefill_v2_opt.func
 
-    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix=f"w9_p4c_{mode_tag}_") as td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix=f"dsv41_sp4_attn_{mode_tag}_") as td:
         dump = Path(td) / "dump"
         fn = ax.builder(run_mode=ax.RunMode.BRUN, enable_cache=False, dump_path=dump, check=ax.Check.NO_CHECK)(target_fn)
         kw = {
@@ -159,7 +159,7 @@ def main():
             k, ent = fut.result()
             entries[k] = ent
             print(f"[PASS {tag}] {ent['filename']} ({ent['bytes']/1e6:.2f}MB, {ent['sec']}s)", flush=True)
-    out_j = Path(args.out_dir) / "w9_p4c_fused_ffn_attn.json"
+    out_j = Path(args.out_dir) / "sp4_fused_ffn_attn.json"
     out_j.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n")
     print(f"ALL 6 P4c FUSED-FFN ATTN DONE in {time.perf_counter()-t0:.1f}s -> {out_j}", flush=True)
 

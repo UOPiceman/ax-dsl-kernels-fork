@@ -121,7 +121,7 @@ def _kv_cap_per_seq(context_len: int, ratio: int, max_bucket: int = 256) -> int:
         return 256
     # Match dsv41_kv_pool_capacity (dsv41_plan.cpp): exact pow2 for >=64K prevents
     # 256K main_rows=8*524288+1 -> 4,194,305*512 > INT32_MAX signed index overflow.
-    exact_pow2 = os.environ.get("GGML_AXERA_KV_EXACT_POW2", "1") != "0"
+    exact_pow2 = True
     if exact_pow2 and context_len >= 65536 and (context_len & (context_len - 1)) == 0:
         return max(8, context_len // ratio)
     return _next_pow2((context_len + max_bucket) // ratio)

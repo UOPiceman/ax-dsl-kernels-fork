@@ -1,4 +1,4 @@
-"""Wave-10 Native MXFP8/NVFP4 KV Quantize, Dequantize & Overlapped QK/PV Helpers.
+"""Native MXFP8/NVFP4 KV Quantize, Dequantize & Overlapped QK/PV Helpers.
 
 Shared by BOTH Prefill (`attention_prefill_opt`, `attention_prefill_v2_opt`) and
 Verify/Decode (`attention_batched_opt`) to eliminate code duplication (`code_format.md` s5.2).

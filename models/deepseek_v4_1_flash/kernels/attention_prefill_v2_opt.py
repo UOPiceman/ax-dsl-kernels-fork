@@ -1,4 +1,4 @@
-"""Wave-4 Stage-2 High-Throughput T=128/T=256 Non-SWA Prefill Attention for DeepSeek-V4.1-Flash.
+"""High-Throughput T=128/T=256 Non-SWA Prefill Attention for DeepSeek-V4.1-Flash.
 
 Two breakthrough improvements over `attention_prefill_opt`:
   1. Batched Sparse Indexer (m_q=8 queries per 512-key DDR load): reduces index KV DDR traffic by
@@ -6,7 +6,7 @@ Two breakthrough improvements over `attention_prefill_opt`:
   2. Compact `ax.dsl.range` per-row sparse attention loop (zero 64x Python unrolling): shrinks
      T=256 graph from 52,000 ops (17 min compile, 11 MB) to ~1,800 ops (~45s compile, <1 MB I-cache!).
 
-Kept in a dedicated module so all existing Wave-3 & Wave-4 Stage-1 cache keys stay 100% untouched.
+Kept in a dedicated module so all existing & cache keys stay 100% untouched.
 """
 
 from __future__ import annotations
@@ -363,7 +363,7 @@ def attention_prefill_v2_opt(
     ffn_post=None,
     ffn_comb=None,
 ):
-    """Wave-4 Stage-2 non-SWA Prefill Attention (T=128/256): 8x-batched Indexer + ax.dsl.range row loop."""
+    """non-SWA Prefill Attention (T=128/256): 8x-batched Indexer + ax.dsl.range row loop."""
     rows, _, hidden = residual.shape
     heads, dim = sink.shape[0], wkv.shape[0]
     core = ax.program_id(0)
