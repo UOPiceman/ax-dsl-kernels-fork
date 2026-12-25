@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile Wave-9/10 2-Stream Hardware-Pipelined NeuLink C2C Communication Kernels.
+"""Compile 2-Stream Hardware-Pipelined NeuLink C2C Communication Kernels.
 
 Compiles standalone NeuLink C2C kernels (4 ranks x 5 ops):
   1. neulink_ag_even_c256_t2048_r{0..3}: 2-stream split-half AllGather on [2048, 5120] BF16.
@@ -93,7 +93,7 @@ def compile_ag_c256_one(out_dir_str: str, rank: int) -> tuple[str, dict]:
     dst, pt_dst = out_dir / fname, out_dir / f"{fname}.patch_table.txt"
     t0 = time.perf_counter()
 
-    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix=f"w9_p6_ag_r{rank}_") as td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix=f"dsv41_ag_r{rank}_") as td:
         ax.init(chip_num=4, chip_id=rank)
         @ax.builder(run_mode=ax.RunMode.BRUN, enable_cache=False, dump_path=Path(td) / "dump", check=ax.Check.NO_CHECK)
         def sp4_allgather_2048_c256(
@@ -224,7 +224,7 @@ def compile_c2c_2stream_one(out_dir_str: str, kind: str, rank: int) -> tuple[str
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Compile Wave-9/10 2-stream C2C AllGather & KV kernels.")
+    ap = argparse.ArgumentParser(description="Compile 2-stream C2C AllGather & KV kernels.")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--workers", type=int, default=16)
     args = ap.parse_args()

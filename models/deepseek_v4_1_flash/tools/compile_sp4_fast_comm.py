@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave-9 P2: Compile 2-Stream Split-Half NeuLink AllGather (512->2048) & ReduceScatter (2048->512) MoE.
+"""Compile 2-Stream Split-Half NeuLink AllGather (512->2048) & ReduceScatter (2048->512) MoE.
 
 Replaces:
   1. 4x host memcpy_d2d(zero_512) + 41.94 MB AllReduce (`mid_x_ag`: 160.7 ms/20L)
@@ -297,7 +297,7 @@ def compile_allgather_hi_one(out_dir_str: str, rank: int, chunk_rows: int = 128)
     key = f"k=neulink_ag_hi_even_r{rank}|T={rows}"
 
     t0 = time.perf_counter()
-    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix=f"w9_aghi_r{rank}_") as td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix=f"dsv41_aghi_r{rank}_") as td:
         ax.init(chip_num=4, chip_id=rank)
         dump = Path(td) / "dump"
 
@@ -352,7 +352,7 @@ def compile_allgather_one(out_dir_str: str, rank: int, chunk_rows: int = 128) ->
     key = f"k=neulink_add_even_r{rank}|T=2048"
 
     t0 = time.perf_counter()
-    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix=f"w9_ag_r{rank}_") as td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix=f"dsv41_ag_r{rank}_") as td:
         ax.init(chip_num=4, chip_id=rank)
         dump = Path(td) / "dump"
 
@@ -415,7 +415,7 @@ def compile_moe_rs_one(
     t0 = time.perf_counter()
     mw, _ = _make_moe_weights("cpu", n_hot=0, rows=rows, precision="nvfp4", moe_tp=1)
 
-    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix=f"w9_rs_l{lanes}_r{rank}_") as td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix=f"dsv41_rs_l{lanes}_r{rank}_") as td:
         ax.init(chip_num=4, chip_id=rank)
         dump = Path(td) / "dump"
 
@@ -521,7 +521,7 @@ def main():
             entries[k] = ent
             print(f"[PASS {kind} r={r}] {ent['filename']} ({ent['bytes']/1e6:.2f}MB, sites={ent['patch_sites']}, {ent['sec']}s)", flush=True)
 
-    out_json = Path(args.out_dir) / f"w9_p2_l{args.lanes}_{args.only}.json"
+    out_json = Path(args.out_dir) / f"sp4_fast_comm_l{args.lanes}_{args.only}.json"
     out_json.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n")
     print(f"ALL DONE in {time.perf_counter()-t0:.1f}s -> {out_json}", flush=True)
 

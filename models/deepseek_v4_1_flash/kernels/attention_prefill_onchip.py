@@ -1,4 +1,4 @@
-"""Wave-10 V2 On-Chip Two-Half Zero-tmp_q-Spill Prefill Attention (MR !10033 architecture).
+"""On-Chip Two-Half Zero-tmp_q-Spill Prefill Attention.
 
 Eliminates 100% of DDR `tmp_q` [256, 32768] traffic (64 MB/call = 2.56 GiB/20L) and barriers:
   1. Outer-halves = 2 (128 rows/half, 32 rows/core/half): single-head WqB with 1-head-ahead

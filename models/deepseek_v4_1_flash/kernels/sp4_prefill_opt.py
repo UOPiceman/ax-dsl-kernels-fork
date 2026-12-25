@@ -1,7 +1,7 @@
-"""Wave-8/10 SP4 (2x256 tokens/chip) Replicated 64-Head Prefill Helper Kernels.
+"""SP4 (2x256 tokens/chip) Replicated 64-Head Prefill Helper Kernels.
 
 Provides the minimal, flat building blocks for Sequence-Parallel 4 (SP4) Macro-Prefill:
-  1. `sp4_kv_append_c4`: Wave-10 Lite mode eliminates 100% of
+  1. `sp4_kv_append_c4`: Lite mode eliminates 100% of
      wasted `residual_out` DDR writes (-10.5 MB/call), `hc` matmul, and 20-iter Sinkhorn,
      and slices SWA halo projection strictly to the trailing 128 rows (`[128..255]`).
   2. `sp4_mhc_ffn_prep_c4`: runs mHC FFN pre-mix + RMSNorm on each rank's 512 tokens.

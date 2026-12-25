@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave-9 D2b: Compile B=4 (T=20) & B=8 (T=40) 3L MTP Super-Graph (NVFP4 Attn/MoE + MXFP8 Head + Top-256)."""
+"""Compile B=4 (T=20) & B=8 (T=40) 3L MTP Super-Graph (NVFP4 Attn/MoE + MXFP8 Head + Top-256)."""
 import argparse, hashlib, json, os, tempfile, time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -13,7 +13,7 @@ from models.deepseek_v4_1_flash.tools import compile_p2_layer_fused_aot as cp2
 from models.deepseek_v4_1_flash.tools.compile_p4_supergraph_aot import _make_attn_tp4_weights
 from models.deepseek_v4_1_flash.tools.precompile_all_opt_axmodels import _make_moe_weights
 
-OUT_DIR = Path(os.environ.get("W9_MTP_OUT", "./output/mtp_mx8_top256"))
+OUT_DIR = Path(os.environ.get("AX_MTP_OUT", "./output/mtp_mx8_top256"))
 V_SHARD = 32320
 
 def _sha256(p: Path) -> str:
@@ -95,7 +95,7 @@ def compile_one(rows: int, rank: int):
         "out_top256_idx": torch.empty((rows, 256), dtype=torch.int32),
         **cfa.make_signal_descriptors(),
     }
-    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix=f"w9_mtp_mx8_{rows}_r{rank}_") as td:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix=f"dsv41_mtp_mx8_{rows}_r{rank}_") as td:
         ax.init(chip_num=4, chip_id=rank)
         fn = make_mtp_3l_super(ax.RunMode.BRUN, Path(td) / "dump", batched=batched, head_top256=True)
         fn[4, 4]
@@ -125,6 +125,6 @@ if __name__ == "__main__":
             entries[k] = v
             fn, mb, sec, sites, gprs = v["filename"], v["bytes"]/1e6, v["sec"], v["patch_sites"], v.get("peak_gprs")
             print(f"[PASS D2b MTP-MX8-TOP256] {k} -> {fn} ({mb:.2f}MB, {sec}s, sites={sites}, gprs={gprs})", flush=True)
-    out_j = OUT_DIR / "w9_d2b_mtp_mx8_top256.json"
+    out_j = OUT_DIR / "mtp_mx8_top256.json"
     out_j.write_text(json.dumps({"entries": entries}, indent=2) + "\n")
     print("ALL_D2B_MTP_DONE", flush=True)

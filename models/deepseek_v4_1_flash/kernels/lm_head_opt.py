@@ -1,6 +1,6 @@
 """Fused final mHC collapse + RMSNorm + TP4 BF16/MXFP8/NVFP4 LM-Head with On-Chip Top-1 / Top-256.
 
-Wave-8 P2/P3 upgrades:
+/P3 upgrades:
   - Uses `linear_opt.linear` for hardware-native NVFP4-G16 (93 MB/chip vs 171 MB MXFP8, -46% DDR).
   - Supports streaming per-core Top-64 (`local_topk_val` BF16[T, 256] + `local_topk_idx` I32[T, 256])
     for 3L MTP Head: cuts D2H 42x (323 KB -> 7.7 KB at T=5; 1.29 MB -> 30.7 KB at T=20) and cuts

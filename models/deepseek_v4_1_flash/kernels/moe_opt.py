@@ -8,7 +8,7 @@ optimizations:
      with single-pass 1:1 lane mapping for T=16 (lanes=16) and T=32 (lanes=32).
   2. Zero ax.dsl.nonzero across all paths (eliminates AX8860 TENG cmp+nonzero hang):
      deterministic _compact_active_indices (DAU topk + FP32 tie-break) + _direct_lane_route.
-  3. RBA-gated Wave-2 optimizations (default None = auto per-precision/T gate; explicit False
+  3. RBA-gated optimizations (default None = auto per-precision/T gate; explicit False
      disables cleanly):
      - opt_mhc_ksplit: 4-stream K-split mHC entry (auto ON for native T<=16).
      - opt_merge_down_spans: full 1280-col expert_down span (auto ON for T>=32 or native).

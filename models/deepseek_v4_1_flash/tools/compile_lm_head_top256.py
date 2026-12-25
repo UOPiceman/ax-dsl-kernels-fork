@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave-9: Compile backbone MXFP8 LM-Head with simultaneous On-Chip Top-1 + Top-256 (per rank).
+"""Compile backbone MXFP8 LM-Head with simultaneous On-Chip Top-1 + Top-256 (per rank).
 
 Produces `lm_head_fused_mxfp8_top256_t{T}_r{rank}.axmodel` exposing:
   - local_max_val  FP32[T, 4]   (exact per-core Top-1 for greedy fast path)
@@ -28,7 +28,7 @@ from models.deepseek_v4_1_flash.kernels.lm_head_opt import (
 )
 from models.deepseek_v4_1_flash.tools import compile_neulink_fused_aot as cfa
 
-OUT_DIR = Path(os.environ.get("W9_LMH_OUT", "./output/lm_head_mxfp8_top256"))
+OUT_DIR = Path(os.environ.get("AX_LMH_OUT", "./output/lm_head_mxfp8_top256"))
 V_SHARD = 32320
 HIDDEN = 5120
 
@@ -122,7 +122,7 @@ def compile_one(rows: int, rank: int, topk_per_core: int = 64) -> dict:
         "local_topk_idx": torch.zeros((rows, 4 * topk_per_core), dtype=torch.int32),
         "topk_per_core": topk_per_core,
     }
-    with tempfile.TemporaryDirectory(prefix=f"w9_lmh_t{rows}_r{rank}_") as td:
+    with tempfile.TemporaryDirectory(prefix=f"dsv41_lmh_t{rows}_r{rank}_") as td:
         kernel = ax.builder(
             run_mode=ax.RunMode.BRUN,
             enable_cache=False,

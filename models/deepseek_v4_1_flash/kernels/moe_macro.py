@@ -1,4 +1,4 @@
-"""Wave-10 V2 High-MFU Prefill MoE for DeepSeek-V4.1-Flash (4xAX8860 NVFP4-G16).
+"""High-MFU Prefill MoE for DeepSeek-V4.1-Flash (4xAX8860 NVFP4-G16).
 
 Full adoption of MR !10033 Prefill MoE breakthroughs adapted for NVFP4-G16 (E4M3 + scale2=1/64):
   1. Shared Expert OCM preload ONCE (eliminates 8x DDR weight re-reads across 2048 tokens)
@@ -11,7 +11,7 @@ Full adoption of MR !10033 Prefill MoE breakthroughs adapted for NVFP4-G16 (E4M3
   4. Cross-bucket `step_bucket` pipelining: primes bucket 0 and overlaps bucket i+1 input
      gather + tail DMA with bucket i Down projections; single 256-col `index_add`.
 
-Preserves 100% identical weight tensor shapes/layouts and IO contracts with Wave-9.
+Preserves 100% identical weight tensor shapes/layouts and IO contracts with .
 Strictly isolated under models/deepseek_v4_1_flash/kernels/ (0 upstream ax-kernels changes).
 """
 from __future__ import annotations
@@ -167,7 +167,7 @@ def route_and_init_accumulator_macro(
     *,
     router_bf16,
 ):
-    """Wave-10 V2 SP4 Router (unary_lut_float) + OCM-Preloaded Shared Expert in 4x 512-row overlapped chunks."""
+    """SP4 Router (unary_lut_float) + OCM-Preloaded Shared Expert in 4x 512-row overlapped chunks."""
     rows, hidden = x.shape
     width = columns.stop - columns.start
     core = ax.program_id(0)
@@ -417,7 +417,7 @@ def _build_active_bucket_schedule(ids, experts: int, rank: int, rows: int, lanes
 def routed_macro_prefill_nmc(
     x, ids, probs, gate_weights, down_weights, accumulator, rank: int, *, lanes: int = 128,
 ):
-    """Wave-10 V2 Cross-Bucket Pipelined Prefill MoE (MR !10033 paired-core tail + SHARED_OCM overlap)."""
+    """Cross-Bucket Pipelined Prefill MoE."""
     assert lanes in (64, 128), f"Unsupported lanes={lanes}"
     rows, hidden = x.shape
     expert_gate_up, expert_gate_up_scale = gate_weights
