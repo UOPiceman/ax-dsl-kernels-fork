@@ -166,6 +166,7 @@ def _make_attn_tp4_weights(layer: int, precision: str, dev: str = "cpu") -> dict
 def _make_sb_kwargs(
     tmpl_name: str, rows: int, rank: int, max_slots: int,
     precision: str = "native", context_len: int = 4096, moe_tp: int = 1,
+    use_kv_descriptors: bool = False,
 ) -> dict:
     from models.deepseek_v4_1_flash.tools.precompile_all_opt_axmodels import _make_moe_weights
 
@@ -260,6 +261,24 @@ def _make_sb_kwargs(
         kw["tap0"] = torch.empty_like(ak["residual"])
         kw["tap1"] = torch.empty_like(ak["residual"])
         kw["tap2"] = torch.empty_like(ak["residual"])
+    if use_kv_descriptors:
+        kw["swa_b"] = None
+        kw["swa_scale_b"] = None
+        for i in range(k):
+            kw[f"swa_{i}"] = torch.zeros((1, 512), dtype=torch.float8_e4m3fn)
+            kw[f"swa_scale_{i}"] = torch.full((1, 16), 120, dtype=torch.uint8)
+            kw[f"swa_start_{i}"] = torch.zeros((2,), dtype=torch.uint32)
+            kw[f"swa_scale_start_{i}"] = torch.zeros((2,), dtype=torch.uint32)
+        if mode0 != "swa":
+            kw["main"] = torch.zeros((1, 256), dtype=torch.uint8)
+            kw["main_scale"] = torch.full((1, 32), 120, dtype=torch.uint8).view(torch.float8_e4m3fn)
+            kw["main_start_addr"] = torch.zeros((2,), dtype=torch.uint32)
+            kw["main_scale_start_addr"] = torch.zeros((2,), dtype=torch.uint32)
+            if kw.get("index") is not None:
+                kw["index"] = torch.zeros((1, 64), dtype=torch.uint8)
+                kw["index_scale"] = torch.full((1, 4), 120, dtype=torch.uint8)
+                kw["index_start_addr"] = torch.zeros((2,), dtype=torch.uint32)
+                kw["index_scale_start_addr"] = torch.zeros((2,), dtype=torch.uint32)
     return kw
 
 
@@ -288,7 +307,7 @@ def compile_one(task: dict) -> dict:
         return {"logical_key": task["logical_key"], "filename": task["filename"], "entry": entry, "elapsed_s": 0.0, "bytes": nbytes, "sites": sites, "peak_gprs": None}
 
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix="p4_sg_") as td:
-        ax.init(chip_num=4, chip_id=rank)
+        ax.init(chip_num=4, rank_id=rank)
         if kind == "mtp_3l_super":
             batched = (rows > 5)
             kernel = make_mtp_3l_super(ax.RunMode.BRUN, Path(td) / "dump", batched=batched)
@@ -300,7 +319,7 @@ def compile_one(task: dict) -> dict:
                 ax.RunMode.BRUN, Path(td) / "dump",
                 spec["modes"], with_carry=spec["carry"], with_tap=spec["tap"],
             )
-            kw = _make_sb_kwargs(tmpl_name, rows, rank, max_slots=task.get("max_slots", 8), precision=task.get("precision", "native"), context_len=task.get("context_len", 4096), moe_tp=task.get("moe_tp", 1))
+            kw = _make_sb_kwargs(tmpl_name, rows, rank, max_slots=task.get("max_slots", 8), precision=task.get("precision", "native"), context_len=task.get("context_len", 4096), moe_tp=task.get("moe_tp", 1), use_kv_descriptors=bool(task.get("use_kv_descriptors", False)))
         else:
             raise ValueError(f"Unknown kind: {kind}")
 
@@ -342,6 +361,7 @@ def main():
     ap.add_argument("--max-slots", type=int, default=8)
     ap.add_argument("--moe-tp", type=int, choices=[1, 2, 4], default=1)
     ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--use-kv-descriptors", action="store_true")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -366,7 +386,7 @@ def main():
                 for r in ranks:
                     tasks.append({
                         "kind": "superblock", "template": tname, "rows": rows, "rank": r,
-                        "max_slots": args.max_slots, "precision": args.precision, "context_len": args.context_len, "moe_tp": args.moe_tp,
+                        "max_slots": args.max_slots, "precision": args.precision, "context_len": args.context_len, "moe_tp": args.moe_tp, "use_kv_descriptors": args.use_kv_descriptors,
                         "filename": f"{tname}_{args.precision}_t{rows}_r{r}.axmodel" if args.precision != "native" else f"{tname}_t{rows}_r{r}.axmodel",
                         "logical_key": f"k={tname}_r{r}|prec={args.precision}|T={rows}|ctx={args.context_len}|slots={args.max_slots}",
                         "out_dir": str(out_dir),

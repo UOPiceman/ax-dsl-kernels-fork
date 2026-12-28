@@ -657,7 +657,7 @@ def compile_and_verify_one(task: dict) -> dict:
         dump_dir = tmp_dir / "dump"
         dump_dir.mkdir(parents=True, exist_ok=True)
 
-        ax.init(chip_num=CHIP_NUM, chip_id=rank)
+        ax.init(chip_num=CHIP_NUM, rank_id=rank)
         if kind == "attn":
             layer = int(task["layer"])
             carry = bool(task["carry"])

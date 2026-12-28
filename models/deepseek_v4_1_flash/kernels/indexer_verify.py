@@ -21,7 +21,7 @@ VERIFY_SHARD_BK = 512
 
 
 
-def _score_verify_tile_multi(iq_flat, iw_3d, base_off, index, index_scale, ids_t, valid_t, rows: int):
+def _score_verify_tile_multi(iq_flat, iw_3d, base_off, index, index_scale, ids_t, valid_t, rows: int, index_desc=None, index_scale_desc=None):
     """Score T queries x 32 heads against one shared 2048-key tile into BF16[T, 2048]."""
     tile = ids_t.shape[0]
     ih = iw_3d.shape[1]
@@ -32,8 +32,8 @@ def _score_verify_tile_multi(iq_flat, iw_3d, base_off, index, index_scale, ids_t
     for p0 in range(0, tile, 512):
         p1 = min(p0 + 512, tile)
         pw = p1 - p0
-        k_sl = ax.dsl.index_select(index, phys[p0:p1], dim=0)
-        s_sl = ax.dsl.index_select(index_scale, phys[p0:p1], dim=0)
+        k_sl = index_desc.load((phys[p0:p1], 0)) if index_desc is not None else ax.dsl.index_select(index, phys[p0:p1], dim=0)
+        s_sl = index_scale_desc.load((phys[p0:p1], 0)) if index_scale_desc is not None else ax.dsl.index_select(index_scale, phys[p0:p1], dim=0)
         dot = ax.dsl.matmul(
             iq_flat,
             k_sl.view(datatype.mxfp4_x2),
@@ -145,6 +145,8 @@ def select_positions_coop_verify(
     selected,
     mode: str,
     owner: slice,
+    index_start_addr=None,
+    index_scale_start_addr=None,
 ):
     """4-core cooperative multi-row sparse indexer for same-sequence T <= 8 verify steps."""
     rows, ih, idim = iq_sh.shape
@@ -170,9 +172,24 @@ def select_positions_coop_verify(
     stride_st = 4 if rank_blocks else 2
 
     def tile_step(it, *state):
+        # Create tensor descriptors inside the range body so the encoded OCM start_addr_32b
+        # is scoped to each iteration and never clobbered by OCM liveness reuse across iterations.
+        idx_d = (
+            ax.dsl.make_tensor_descriptor(
+                index, shape=index.shape, strides=(index.shape[1], 1), block_shape=(1, index.shape[1]), start_addr=index_start_addr
+            )
+            if index_start_addr is not None else None
+        )
+        idx_sc_d = (
+            ax.dsl.make_tensor_descriptor(
+                index_scale, shape=index_scale.shape, strides=(index_scale.shape[1], 1), block_shape=(1, index_scale.shape[1]), start_addr=index_scale_start_addr
+            )
+            if index_scale_start_addr is not None else None
+        )
         ids_t = offsets + (scan_start + it * tile_i)
         scores_all = _score_verify_tile_multi(
-            iq_flat, iw_3d, base_off, index, index_scale, ids_t, valid_ids(ids_t, scan_stop), rows
+            iq_flat, iw_3d, base_off, index, index_scale, ids_t, valid_ids(ids_t, scan_stop), rows,
+            index_desc=idx_d, index_scale_desc=idx_sc_d,
         )
         ids_row = ids_t.reshape(1, VERIFY_COOP_TILE)
         nxt = []

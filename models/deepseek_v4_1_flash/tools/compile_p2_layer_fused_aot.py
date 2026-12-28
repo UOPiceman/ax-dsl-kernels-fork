@@ -446,7 +446,7 @@ def compile_one(task: dict) -> dict:
     tmp_root = os.environ.get("TMPDIR") or None
     with tempfile.TemporaryDirectory(dir=tmp_root, prefix=f"p2_{kind}_T{rows}_r{rank}_") as tmp_s:
         tmp_dir = Path(tmp_s)
-        ax.init(chip_num=4, chip_id=rank)
+        ax.init(chip_num=4, rank_id=rank)
         if kind == "layer_fused":
             layer = int(task["layer"])
             carry = bool(task["carry"])

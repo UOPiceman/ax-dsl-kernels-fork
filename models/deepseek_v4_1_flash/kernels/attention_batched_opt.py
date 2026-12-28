@@ -66,7 +66,27 @@ from .mhc_opt import mhc_ksplit_begin
 SWA_RING_CAP = 256
 
 
-def _score_tile_batched(query, head_weight, base_offset, cache, scales, ids, valid):
+def _make_row_desc(tensor, start_addr):
+    """Build a capacity-independent 1-row DDR descriptor when start_addr (U32[2]) is given."""
+    if start_addr is None or tensor is None:
+        return None
+    return ax.dsl.make_tensor_descriptor(
+        tensor,
+        shape=tensor.shape,
+        strides=(tensor.shape[1], 1),
+        block_shape=(1, tensor.shape[1]),
+        start_addr=start_addr,
+    )
+
+
+def _gather_rows(tensor, idx, desc=None):
+    """Gather rows by 1D I32 indices via descriptor (runtime 64-bit PA) or static index_select."""
+    if desc is not None:
+        return desc.load((idx, 0))
+    return ax.dsl.index_select(tensor, idx, dim=0)
+
+
+def _score_tile_batched(query, head_weight, base_offset, cache, scales, ids, valid, index_desc=None, index_scale_desc=None):
     """Score tile of compressed index keys belonging strictly to one sequence's [base_offset .. base_offset+cap)."""
     tile = ids.shape[0]
     safe_logical = ax.dsl.mul(ids, valid, output_dtype=ax.int32)
@@ -74,8 +94,8 @@ def _score_tile_batched(query, head_weight, base_offset, cache, scales, ids, val
     score = ax.dsl.create_tensor((1, tile), ax.bf16)
     for start in range(0, tile, 512):
         part = slice(start, min(start + 512, tile))
-        keys = ax.dsl.index_select(cache, phys[part], dim=0)
-        scale = ax.dsl.index_select(scales, phys[part], dim=0)
+        keys = _gather_rows(cache, phys[part], index_desc)
+        scale = _gather_rows(scales, phys[part], index_scale_desc)
         if cache.dtype == ax.uint8:
             dot = ax.dsl.matmul(
                 query,
@@ -108,6 +128,8 @@ def _select_positions_batched(
     selected,
     mode: str,
     global_max_len=None,
+    index_start_addr=None,
+    index_scale_start_addr=None,
 ):
     """Per-query sparse indexer strictly isolated to [base_offset .. base_offset + cap_per_seq)."""
     k = selected.shape[-1]
@@ -129,11 +151,9 @@ def _select_positions_batched(
         # At ctx=4096 (cap=4096 or 8192 <= BYTE_INDEX_TILE=8192), single tile scores all visible keys
         # with zero dynamic range loop and 100% exact Top-K equivalence to select_positions!
         ids = ax.dsl.from_numpy(np.arange(capacity, dtype=np.int32))
-        if mode == "reindex" and blocks is not None:
-            # Respect block list written by publish layer (for ctx<=16K all blocks 0..ceil(len/8)-1 are present).
-            scores = _score_tile_batched(q, weights, base_offset, index, ks, ids, valid_ids(ids, length))
-        else:
-            scores = _score_tile_batched(q, weights, base_offset, index, ks, ids, valid_ids(ids, length))
+        idx_d = _make_row_desc(index, index_start_addr)
+        idx_sc_d = _make_row_desc(ks, index_scale_start_addr)
+        scores = _score_tile_batched(q, weights, base_offset, index, ks, ids, valid_ids(ids, length), index_desc=idx_d, index_scale_desc=idx_sc_d)
         _, order = ax.dsl.topk(scores, k=k)
         out_ids = ax.dsl.where(valid_ids(order, length), order, scalar(-1, ax.int32))
         _ordered_ids(out_ids, selected)
@@ -182,7 +202,9 @@ def _select_positions_batched(
             ids_t = logical
         else:
             valid = valid_ids(ids_t, live_len)
-        score = _score_tile_batched(query, head_weight, base_off, cache, scales, ids_t, valid)
+        idx_d = _make_row_desc(cache, index_start_addr)
+        idx_sc_d = _make_row_desc(scales, index_scale_start_addr)
+        score = _score_tile_batched(query, head_weight, base_off, cache, scales, ids_t, valid, index_desc=idx_d, index_scale_desc=idx_sc_d)
         ids_m = ax.dsl.where(valid, ids_t, scalar(-1, ax.int32)).reshape(1, tile)
         old = state[len(inputs) :]
         result = _merge_scores(
@@ -346,6 +368,10 @@ def _attend_window_rows_batched(
     lengths,
     main,
     main_scale,
+    swa_desc=None,
+    swa_scale_desc=None,
+    main_desc=None,
+    main_scale_desc=None,
 ):
     """Per-row strictly sequence-isolated native sparse attention over SWA-128 + K compressed main slots."""
     loc_rows = q.shape[0]
@@ -363,8 +389,8 @@ def _attend_window_rows_batched(
             ring_slots(ax.dsl.maximum(hist_pos, scalar(0, ax.int32)), SWA_RING_CAP),
             output_dtype=ax.int32,
         )
-        sw_fp8 = ax.dsl.index_select(swa, ring, dim=0)
-        sw_sc = ax.dsl.index_select(swa_scale, ring, dim=0)
+        sw_fp8 = _gather_rows(swa, ring, swa_desc)
+        sw_sc = _gather_rows(swa_scale, ring, swa_scale_desc)
         if not k:
             native_sparse_attention_row(
                 q[r : r + 1], None, sw_fp8, sw_sc, None, None, valid_swa, sink_bf16, out_r=out[r : r + 1]
@@ -374,8 +400,8 @@ def _attend_window_rows_batched(
             safe_mask = valid_ids(ids, lengths[r : r + 1])
             mb_r = main_base_owner[r : r + 1]
             phys = ax.dsl.add(ax.dsl.mul(ids, safe_mask, output_dtype=ax.int32), mb_r, output_dtype=ax.int32)
-            m_pay = ax.dsl.index_select(main, phys, dim=0)
-            m_sc = ax.dsl.index_select(main_scale, phys, dim=0)
+            m_pay = _gather_rows(main, phys, main_desc)
+            m_sc = _gather_rows(main_scale, phys, main_scale_desc)
             valid_all = ax.dsl.concat(valid_swa, safe_mask.reshape(1, k), dim=1)
             native_sparse_attention_row(
                 q[r : r + 1], None, sw_fp8, sw_sc, m_pay, m_sc, valid_all, sink_bf16, out_r=out[r : r + 1]
@@ -451,6 +477,12 @@ def attention_batched_opt(
     verify_carry=None,
     opt_prefetch_proj=True,
     opt_proj_slab=256,
+    swa_start_addr=None,
+    swa_scale_start_addr=None,
+    main_start_addr=None,
+    main_scale_start_addr=None,
+    index_start_addr=None,
+    index_scale_start_addr=None,
 ):
     """4-core Multi-Sequence Batched Attention (T=8/16/32, up to 8 isolated concurrent sequences)."""
     rows, _, hidden = residual.shape
@@ -575,6 +607,7 @@ def attention_batched_opt(
         picks = select_positions_coop_verify(
             iq_sh, iw_sh, base0, all_lens, global_max_len, int(cap_per_seq),
             index, index_scale, blocks, selected, mode, owner,
+            index_start_addr=index_start_addr, index_scale_start_addr=index_scale_start_addr,
         )
     elif computes_index and start < end:
         loc_n = end - start
@@ -624,19 +657,19 @@ def attention_batched_opt(
                     bk1 = ax.dsl.create_tensor((1, blocks.shape[-1]), ax.int32)
                     _select_positions_batched(
                         iq1, iw1, mb1, int(cap_per_seq), index, index_scale, ln1, bk1, pk1, mode,
-                        global_max_len=global_max_len,
+                        global_max_len=global_max_len, index_start_addr=index_start_addr, index_scale_start_addr=index_scale_start_addr,
                     )
                     ax.dsl.select_scatter(bk1, g1, dim=0, r=blocks)
                 elif is_reidx:
                     bk_in = ax.dsl.index_select(blocks, g1, dim=0)
                     _select_positions_batched(
                         iq1, iw1, mb1, int(cap_per_seq), index, index_scale, ln1, bk_in, pk1, mode,
-                        global_max_len=global_max_len,
+                        global_max_len=global_max_len, index_start_addr=index_start_addr, index_scale_start_addr=index_scale_start_addr,
                     )
                 else:
                     _select_positions_batched(
                         iq1, iw1, mb1, int(cap_per_seq), index, index_scale, ln1, None, pk1, mode,
-                        global_max_len=global_max_len,
+                        global_max_len=global_max_len, index_start_addr=index_start_addr, index_scale_start_addr=index_scale_start_addr,
                     )
                 ax.dsl.select_scatter(pk1, g1, dim=0, r=selected)
                 pz = ax.dsl.mul(pk1[0:1, 0:1].reshape(1), scalar(0, ax.int32), output_dtype=ax.int32)
@@ -670,7 +703,7 @@ def attention_batched_opt(
                     block_row,
                     picks[lane : lane + 1],
                     mode,
-                    global_max_len=global_max_len if uses_range_chk else None,
+                    global_max_len=global_max_len if uses_range_chk else None, index_start_addr=index_start_addr, index_scale_start_addr=index_scale_start_addr,
                 )
             ax.dsl.store(picks, r=selected[owner])
 
@@ -704,7 +737,7 @@ def attention_batched_opt(
     context_heads = ax.dsl.create_tensor((rows, heads, dim), ax.bf16, ax.MemoryType.SHARED_OCM)
     main_scale_use = (
         maybe_preload_main_scale_shocm(main_scale, core)
-        if (rows >= 32 and mode != "swa" and main_scale is not None)
+        if (rows >= 32 and mode != "swa" and main_scale is not None and main_scale_start_addr is None)
         else main_scale
     )
     if start < end:
@@ -724,6 +757,10 @@ def attention_batched_opt(
             picks_use = picks
             lengths_use = lengths
             mb_use = value(main_base[owner])
+        swa_desc_loc = _make_row_desc(swa, swa_start_addr)
+        swa_sc_desc_loc = _make_row_desc(swa_scale, swa_scale_start_addr)
+        main_desc_loc = _make_row_desc(main, main_start_addr) if mode != "swa" else None
+        main_sc_desc_loc = _make_row_desc(main_scale_use, main_scale_start_addr) if mode != "swa" else None
         _attend_window_rows_batched(
             q,
             pos,
@@ -737,6 +774,10 @@ def attention_batched_opt(
             lengths_use,
             main,
             main_scale_use,
+            swa_desc=swa_desc_loc,
+            swa_scale_desc=swa_sc_desc_loc,
+            main_desc=main_desc_loc,
+            main_scale_desc=main_sc_desc_loc,
         )
         rotate(q, cosine, sine, inverse=True, r=q)
         ax.dsl.move(q, r=context_heads[owner])

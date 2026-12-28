@@ -45,6 +45,34 @@ def install_supergraph_neulink_hook() -> None:
     from axnn.backend.ax8860 import program_transformation as _pt_mod
     from axnn.backend.ax8860 import spec as _spec
 
+    # Guard against upstream axnn job_cse (f83ab6da6) eliminating duplicate _encode_start_addr
+    # TENG producers without renaming cmd._rtv_inputs[i].t.name on SDMA Gather consumers.
+    from axnn.yasched import job_cse as _jcse
+    import axnn.dsl.builder_onepass as _bop
+    if not getattr(_jcse.job_cse, "_p4_job_cse_rtv_guard", False):
+        _orig_jcse = _jcse.job_cse
+        def _guarded_job_cse(jobs, protected_outputs=(), tensor_sizes=None, ocm_size=None):
+            rtv_names = set()
+            for job in jobs:
+                for cmd in (job.get_cmds() if hasattr(job, "get_cmds") else (getattr(job, "job", job),)):
+                    raw = getattr(cmd, "job", cmd)
+                    for rtv in getattr(raw, "_rtv_inputs", ()) or ():
+                        if getattr(rtv, "t", None) is not None:
+                            rtv_names.add(rtv.t.name)
+                    for t in (getattr(raw, "_rtv_map", None) or {}).values():
+                        if getattr(t, "name", None):
+                            rtv_names.add(t.name)
+            return _orig_jcse(
+                jobs,
+                protected_outputs=frozenset(protected_outputs) | rtv_names,
+                tensor_sizes=tensor_sizes,
+                ocm_size=ocm_size,
+            )
+        _guarded_job_cse._p4_job_cse_rtv_guard = True
+        _jcse.job_cse = _guarded_job_cse
+        if hasattr(_bop, "job_cse"):
+            _bop.job_cse = _guarded_job_cse
+
     if getattr(_pt_mod.transform, "_p4_supergraph_hook", False):
         return
 
@@ -59,21 +87,23 @@ def install_supergraph_neulink_hook() -> None:
                     return m_pre.group(1)
         return None
 
+    def _has_compute_dep(t):
+        return any(_base.NPUCore(dc) != _base.NPUCore.NEULINK for dc, _ in t.extra_deps)
+
     def _split_nl_segments(nl_prog):
         segs_per_sc = []
         for proc in nl_prog.procs:
             segs = []
             cur = []
-            cur_key = None
+            saw_wait = False
             for t in proc.tasks:
-                pre = _task_store_prefix(t)
-                if cur and (t.block != cur[0].block or (pre is not None and cur_key is not None and pre != cur_key)):
+                if cur and (t.block != cur[0].block or (saw_wait and _has_compute_dep(t))):
                     segs.append(cur)
                     cur = []
-                    cur_key = None
+                    saw_wait = False
                 cur.append(t)
-                if pre is not None and cur_key is None:
-                    cur_key = pre
+                if "signal_wait" in t.label:
+                    saw_wait = True
             if cur:
                 segs.append(cur)
             segs_per_sc.append(segs)
@@ -114,32 +144,40 @@ def install_supergraph_neulink_hook() -> None:
             assert len(seg_blocks) == 1, f"Segment {s_idx} spans blocks {seg_blocks}"
             nl_blk = next(iter(seg_blocks))
 
-            prefixes = set()
+            # Entry barrier: mirror the exact union of CORE0..3 compute producer deps recorded
+            # on this segment's NeuLink tasks onto BOTH SC0 & SC1 segment entry tasks (no regex sweep!).
+            seg_cdeps = set()
             for t in seg_tasks:
-                pre = _task_store_prefix(t)
-                if pre is not None:
-                    prefixes.add(pre)
-            assert prefixes, f"Segment {s_idx} ({nl_blk}): could not infer store prefix"
-
-            # Entry barrier: all CORE0..3 stores in nl_blk matching prefixes finish before SC0/SC1 entry.
-            for core, prog in mcg.progs.items():
-                if core == _base.NPUCore.NEULINK:
-                    continue
-                matched_stores = [
-                    t for proc in prog.procs for t in proc.tasks
-                    if t.block == nl_blk and any(t.label.startswith(p) for p in prefixes)
-                ]
-                assert matched_stores, f"Seg {s_idx}: expected stores {prefixes} on {core.name} in {nl_blk}"
-                for sc in segs_per_sc:
-                    entry = sc[s_idx][0]
-                    existing = set(entry.extra_deps)
-                    for st_t in matched_stores:
-                        if (core.value, st_t.label) not in existing:
-                            mcg.task_add_dep(_base.NPUCore.NEULINK, entry.label, None, core, st_t.label, None)
-                            existing.add((core.value, st_t.label))
+                for dc, dl in t.extra_deps:
+                    if _base.NPUCore(dc) != _base.NPUCore.NEULINK:
+                        seg_cdeps.add((_base.NPUCore(dc), dl))
+            assert seg_cdeps, f"Segment {s_idx} ({nl_blk}): missing compute producer deps"
+            for sc in segs_per_sc:
+                entry = sc[s_idx][0]
+                existing = set(entry.extra_deps)
+                for core, dl in sorted(seg_cdeps, key=lambda x: (x[0].value, x[1])):
+                    if (core.value, dl) not in existing:
+                        mcg.task_add_dep(_base.NPUCore.NEULINK, entry.label, None, core, dl, None)
+                        existing.add((core.value, dl))
 
             # Exit barrier: even segments reduce partial_attn, odd segments reduce partial_moe.
+            # When multiple same-parity segments share one top-level BODY (e.g. T=1 full/pub/reidx),
+            # never attach a later segment's exits to an earlier segment's ld:partial_* consumer!
             seg_labels = {t.label for t in seg_tasks}
+            other_nl_labels = {
+                t.label
+                for os_idx in range(n_segs)
+                if os_idx != s_idx
+                for sc in segs_per_sc
+                for t in sc[os_idx]
+            }
+            same_blk_parity = [
+                os_idx
+                for os_idx in range(n_segs)
+                if (os_idx % 2 == s_idx % 2) and segs_per_sc[0][os_idx][0].block == nl_blk
+            ]
+            seg_ord = same_blk_parity.index(s_idx)
+            n_same = len(same_blk_parity)
             exits = [sc[s_idx][-1] for sc in segs_per_sc]
             exit_labels = {t.label for t in exits}
             ld_tag = "ld:partial_attn" if (s_idx % 2 == 0) else "ld:partial_moe"
@@ -149,16 +187,34 @@ def install_supergraph_neulink_hook() -> None:
                 if core == _base.NPUCore.NEULINK:
                     continue
                 for proc in prog.procs:
+                    unmatched_lds = []
                     for t in proc.tasks:
                         if t.block != nl_blk:
                             continue
-                        if ld_tag in t.label:
-                            consumers.add((core, t.label))
+                        has_this = False
+                        has_other = False
                         for dc, dl in list(t.extra_deps):
-                            if _base.NPUCore(dc) == _base.NPUCore.NEULINK and dl in seg_labels:
+                            if _base.NPUCore(dc) == _base.NPUCore.NEULINK:
+                                if dl in seg_labels:
+                                    has_this = True
+                                    consumers.add((core, t.label))
+                                    if dl not in exit_labels:
+                                        mcg.task_del_dep(core, t.label, _base.NPUCore.NEULINK, dl)
+                                elif dl in other_nl_labels:
+                                    has_other = True
+                        if ld_tag in t.label and not has_this and not has_other:
+                            unmatched_lds.append(t)
+                    if unmatched_lds:
+                        if n_same == 1:
+                            for t in unmatched_lds:
                                 consumers.add((core, t.label))
-                                if dl not in exit_labels:
-                                    mcg.task_del_dep(core, t.label, _base.NPUCore.NEULINK, dl)
+                        else:
+                            # Partition unmatched same-block ld_tag tasks evenly across same-parity segments in order.
+                            per = max(1, len(unmatched_lds) // n_same)
+                            lo = seg_ord * per
+                            hi = len(unmatched_lds) if seg_ord == n_same - 1 else (seg_ord + 1) * per
+                            for t in unmatched_lds[lo:hi]:
+                                consumers.add((core, t.label))
 
             for core, clabel in consumers:
                 ctask = mcg.tasks[core][clabel]
@@ -231,9 +287,9 @@ def install_supergraph_neulink_hook() -> None:
                 return res
         return _orig_transform(mcg, opt, block_graphs, relative_addr_spaces)
 
-    def _patched_multicore_dep_analysis(mcg, runtime_data_spec, external_label_mapping=None, print_sync_table=False):
+    def _patched_multicore_dep_analysis(mcg, runtime_data_spec, external_label_mapping=None, print_sync_table=False, **kwargs):
         sync_info, global_reg_base = _orig_multicore_dep_analysis(
-            mcg, runtime_data_spec, external_label_mapping=external_label_mapping, print_sync_table=print_sync_table
+            mcg, runtime_data_spec, external_label_mapping=external_label_mapping, print_sync_table=print_sync_table, **kwargs
         )
         if _base.NPUCore.NEULINK not in mcg.progs:
             return sync_info, global_reg_base
@@ -604,6 +660,12 @@ def make_backbone_superblock(
         even_s1_b, even_s1_a, even_s2_b, even_s2_a,
         odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a,
         chip_id,
+        swa_0=None, swa_1=None, swa_2=None, swa_3=None,
+        swa_scale_0=None, swa_scale_1=None, swa_scale_2=None, swa_scale_3=None,
+        swa_start_0=None, swa_start_1=None, swa_start_2=None, swa_start_3=None,
+        swa_scale_start_0=None, swa_scale_start_1=None, swa_scale_start_2=None, swa_scale_start_3=None,
+        main_start_addr=None, main_scale_start_addr=None,
+        index_start_addr=None, index_scale_start_addr=None,
     ):
         split_gu = (expert_gate_up_b1 is not None)
         e_cnt = expert_down_b.shape[0] // k_layers
@@ -615,6 +677,10 @@ def make_backbone_superblock(
         )
         streams = (ax.parallel.stream(), ax.parallel.stream())
         taps = (None, tap0, tap1, tap2) if with_tap else (None,) * k_layers
+        swa_views = (swa_0, swa_1, swa_2, swa_3)
+        swa_sc_views = (swa_scale_0, swa_scale_1, swa_scale_2, swa_scale_3)
+        swa_starts = (swa_start_0, swa_start_1, swa_start_2, swa_start_3)
+        swa_sc_starts = (swa_scale_start_0, swa_scale_start_1, swa_scale_start_2, swa_scale_start_3)
 
         for i, lmode in enumerate(layer_modes):
             in_res = residual if i == 0 else residual_out
@@ -642,7 +708,8 @@ def make_backbone_superblock(
                 wk=wk if use_src else None, sk=sk if use_src else None, nk=nk if use_src else None,
                 wi=wi if use_src else None, si=si if use_src else None,
                 wh=wh if use_src else None, sh=sh if use_src else None,
-                swa=_slice_bank(swa_b, i), swa_scale=_slice_bank(swa_scale_b, i),
+                swa=swa_views[i] if swa_views[i] is not None else _slice_bank(swa_b, i),
+                swa_scale=swa_sc_views[i] if swa_sc_views[i] is not None else _slice_bank(swa_scale_b, i),
                 main=main, main_scale=main_scale, index=index, index_scale=index_scale,
                 selected=selected, blocks=blocks,
                 partial=partial_attn, post=mid_post, comb=mid_comb, next_pre=mid_pre,
@@ -652,6 +719,12 @@ def make_backbone_superblock(
                 carry_pool=carry_pool if (with_carry and i == 0) else None,
                 verify_carry=verify_carry if (with_carry and i == 0) else None,
                 opt_prefetch_proj=True, opt_proj_slab=256,
+                swa_start_addr=swa_starts[i],
+                swa_scale_start_addr=swa_sc_starts[i],
+                main_start_addr=main_start_addr if lmode != "swa" else None,
+                main_scale_start_addr=main_scale_start_addr if lmode != "swa" else None,
+                index_start_addr=index_start_addr if use_src and lmode in ("full", "publish", "reindex") else None,
+                index_scale_start_addr=index_scale_start_addr if use_src and lmode in ("full", "publish", "reindex") else None,
             )
             neulink_all_reduce_pingpong_bf16(
                 partial_attn,
@@ -717,6 +790,12 @@ def make_backbone_superblock(
             even_s1_b, even_s1_a, even_s2_b, even_s2_a,
             odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a,
             chip_id: int = 0,
+            swa_0=None, swa_1=None, swa_2=None, swa_3=None,
+            swa_scale_0=None, swa_scale_1=None, swa_scale_2=None, swa_scale_3=None,
+            swa_start_0=None, swa_start_1=None, swa_start_2=None, swa_start_3=None,
+            swa_scale_start_0=None, swa_scale_start_1=None, swa_scale_start_2=None, swa_scale_start_3=None,
+            main_start_addr=None, main_scale_start_addr=None,
+            index_start_addr=None, index_scale_start_addr=None,
         ):
             _run_body(
                 residual, incoming_pre, prev_branch, prev_post, prev_comb,
@@ -740,6 +819,13 @@ def make_backbone_superblock(
                 even_s1_b, even_s1_a, even_s2_b, even_s2_a,
                 odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a,
                 chip_id,
+                swa_0=swa_0, swa_1=swa_1, swa_2=swa_2, swa_3=swa_3,
+                swa_scale_0=swa_scale_0, swa_scale_1=swa_scale_1, swa_scale_2=swa_scale_2, swa_scale_3=swa_scale_3,
+                swa_start_0=swa_start_0, swa_start_1=swa_start_1, swa_start_2=swa_start_2, swa_start_3=swa_start_3,
+                swa_scale_start_0=swa_scale_start_0, swa_scale_start_1=swa_scale_start_1,
+                swa_scale_start_2=swa_scale_start_2, swa_scale_start_3=swa_scale_start_3,
+                main_start_addr=main_start_addr, main_scale_start_addr=main_scale_start_addr,
+                index_start_addr=index_start_addr, index_scale_start_addr=index_scale_start_addr,
             )
             return partial_moe, next_pre, post, comb, residual_out
         return sb_carry
@@ -768,6 +854,12 @@ def make_backbone_superblock(
             even_s1_b, even_s1_a, even_s2_b, even_s2_a,
             odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a,
             chip_id: int = 0,
+            swa_0=None, swa_1=None, swa_2=None, swa_3=None,
+            swa_scale_0=None, swa_scale_1=None, swa_scale_2=None, swa_scale_3=None,
+            swa_start_0=None, swa_start_1=None, swa_start_2=None, swa_start_3=None,
+            swa_scale_start_0=None, swa_scale_start_1=None, swa_scale_start_2=None, swa_scale_start_3=None,
+            main_start_addr=None, main_scale_start_addr=None,
+            index_start_addr=None, index_scale_start_addr=None,
         ):
             _run_body(
                 residual, incoming_pre, prev_branch, prev_post, prev_comb,
@@ -791,6 +883,13 @@ def make_backbone_superblock(
                 even_s1_b, even_s1_a, even_s2_b, even_s2_a,
                 odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a,
                 chip_id,
+                swa_0=swa_0, swa_1=swa_1, swa_2=swa_2, swa_3=swa_3,
+                swa_scale_0=swa_scale_0, swa_scale_1=swa_scale_1, swa_scale_2=swa_scale_2, swa_scale_3=swa_scale_3,
+                swa_start_0=swa_start_0, swa_start_1=swa_start_1, swa_start_2=swa_start_2, swa_start_3=swa_start_3,
+                swa_scale_start_0=swa_scale_start_0, swa_scale_start_1=swa_scale_start_1,
+                swa_scale_start_2=swa_scale_start_2, swa_scale_start_3=swa_scale_start_3,
+                main_start_addr=main_start_addr, main_scale_start_addr=main_scale_start_addr,
+                index_start_addr=index_start_addr, index_scale_start_addr=index_scale_start_addr,
             )
             return partial_moe, next_pre, post, comb, residual_out, tap0, tap1, tap2
         return sb_tap
@@ -817,6 +916,12 @@ def make_backbone_superblock(
         even_s1_b, even_s1_a, even_s2_b, even_s2_a,
         odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a,
         chip_id: int = 0,
+        swa_0=None, swa_1=None, swa_2=None, swa_3=None,
+        swa_scale_0=None, swa_scale_1=None, swa_scale_2=None, swa_scale_3=None,
+        swa_start_0=None, swa_start_1=None, swa_start_2=None, swa_start_3=None,
+        swa_scale_start_0=None, swa_scale_start_1=None, swa_scale_start_2=None, swa_scale_start_3=None,
+        main_start_addr=None, main_scale_start_addr=None,
+        index_start_addr=None, index_scale_start_addr=None,
     ):
         _run_body(
             residual, incoming_pre, prev_branch, prev_post, prev_comb,
@@ -840,6 +945,13 @@ def make_backbone_superblock(
             even_s1_b, even_s1_a, even_s2_b, even_s2_a,
             odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a,
             chip_id,
+            swa_0=swa_0, swa_1=swa_1, swa_2=swa_2, swa_3=swa_3,
+            swa_scale_0=swa_scale_0, swa_scale_1=swa_scale_1, swa_scale_2=swa_scale_2, swa_scale_3=swa_scale_3,
+            swa_start_0=swa_start_0, swa_start_1=swa_start_1, swa_start_2=swa_start_2, swa_start_3=swa_start_3,
+            swa_scale_start_0=swa_scale_start_0, swa_scale_start_1=swa_scale_start_1,
+            swa_scale_start_2=swa_scale_start_2, swa_scale_start_3=swa_scale_start_3,
+            main_start_addr=main_start_addr, main_scale_start_addr=main_scale_start_addr,
+            index_start_addr=index_start_addr, index_scale_start_addr=index_scale_start_addr,
         )
         return partial_moe, next_pre, post, comb, residual_out
     return sb_plain
