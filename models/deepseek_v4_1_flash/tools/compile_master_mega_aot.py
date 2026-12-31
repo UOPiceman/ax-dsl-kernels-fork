@@ -158,6 +158,54 @@ class TemplateSpec:
     allowed_deltas: tuple[int, ...]
 
 
+
+LAST_COMPILE: dict = {}
+
+
+def _record_neulink_audit(nl) -> None:
+    if nl is None:
+        return
+    ad = getattr(nl, "address_directory", None)
+    LAST_COMPILE["addr_mode"] = getattr(ad, "addr_mode", None)
+    from axnn.dsl.device_npu.neulink import InstructionType
+
+    branch_ops = {InstructionType.JUMP.value, InstructionType.BRANCHZ.value}
+    infos = (getattr(nl, "neulink_info", None) or {}).values()
+    LAST_COMPILE["neulink_branch_ops"] = sum(
+        1
+        for cinfo in infos
+        for inst in getattr(cinfo, "instructions", ())
+        if getattr(inst, "opcode", None) in branch_ops
+    )
+
+
+def install_compile_inspector() -> None:
+    """Record swap_bytes, has_parallel_fp_nmc, unchunked_ns, and NeuLink audit on every compile."""
+    if getattr(AX8860Backend.assemble_model, "_dsv41_inspector", False):
+        return
+    orig = AX8860Backend.assemble_model
+
+    def _wrapped(self, model, *args, **kwargs):
+        # 4-chip cmodel simulator shares TOTAL_CHANNEL=32 LZ4 slots across all chips; disable LZ4
+        # mcode compression during 4-chip CRUN simulation (zero effect on numerical/OCM/NeuLink gates).
+        opt = kwargs.get("opt") if "opt" in kwargs else (args[0] if args else None)
+        if opt is not None and getattr(model, "distributed_info", None) is not None:
+            opt.compress_mcode = False
+        asm = orig(self, model, *args, **kwargs)
+        LAST_COMPILE.clear()
+        io_specs = getattr(model, "io_specs", None) or {}
+        ddr_swap = io_specs.get("ddr_swap")
+        LAST_COMPILE["swap_bytes"] = 0 if ddr_swap is None else int(ddr_swap.size)
+        LAST_COMPILE["has_parallel_fp_nmc"] = (getattr(asm, "debug_field", None) or {}).get(
+            "has_parallel_fp_nmc"
+        )
+        LAST_COMPILE["unchunked_ns"] = getattr(asm, "unchunked_timestamp", None)
+        _record_neulink_audit(getattr(asm, "neulink_assembled_model", None))
+        return asm
+
+    _wrapped._dsv41_inspector = True
+    AX8860Backend.assemble_model = _wrapped
+
 def _append_verify_specs(
     specs: list[TemplateSpec],
     *,
@@ -1058,7 +1106,6 @@ def compile_one_template_job(args: tuple[TemplateSpec, str, bool, str | None, tu
     import axnn.dsl as ax
     from ax_kernels.deepseek_v4_1_flash_c4.exchange import CHIP_NUM, CORE_NUM
     from ax_kernels.deepseek_v4_1_flash_c4.tests.test_fused_csa_full_moe import _compile_stage
-    from models.deepseek_v4_1_flash.tests.test_mega_nvfp4_crun import LAST_COMPILE, install_compile_inspector
 
     _install_deterministic_wrap_version()
     _install_nmc_guard(nmc_guard_mode)
