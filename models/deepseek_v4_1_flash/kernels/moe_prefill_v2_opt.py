@@ -453,7 +453,7 @@ def moe_mega_prefill_v2_nonzero(
     v2_cw_0, v2_ccw_0, v2_cw_1, v2_ccw_1, v2_cw_2, v2_ccw_2,
     rank, local_rows, hidden, sig_base=1,
 ):
-    """Fused 4-chip EP4 Prefill MoE v2 + Native Nonzero (T=4096): AG2 -> moe_experts_prefill_v2 -> RS2.
+    """Fused 4-chip EP4 Prefill MoE v2 + Native Nonzero (T=4096/8192): AG2 -> moe_experts_prefill_v2 -> RS2.
 
     Uses canonical parameter name `moe_partial` (BF16[4*local_rows+1, hidden]) so existing
     SET_IMM/SIG_IMM patch tables and runtime bindings work seamlessly without ABI changes.
